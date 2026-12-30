@@ -1,4 +1,7 @@
-import firebaseConfig from "../firebase-applet-config.json";
+const FIREBASE_PROJECT_ID = "gen-lang-client-0414668770";
+const FIREBASE_ISSUER = `https://securetoken.google.com/${FIREBASE_PROJECT_ID}`;
+const FIREBASE_JWKS_URL =
+  "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
 
 declare const process: {
   env: Record<string, string | undefined>;
@@ -18,12 +21,26 @@ interface VercelResponse {
   end: (body?: string) => void;
 }
 
+interface GoogleJwk {
+  kid: string;
+  kty: string;
+  alg?: string;
+  n: string;
+  e: string;
+}
+
 const MAX_PROMPT_CHARS = 24_000;
 const RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const RATE_MAX_REQUESTS = 25;
 
 // Warm-instance sliding-window rate limiter per verified UID / IP
 const rateBuckets = new Map<string, number[]>();
+
+// Cached Google Firebase SecureToken JWKs (refreshed per Cache-Control max-age)
+let jwksCache: { keys: Map<string, GoogleJwk>; expiresAt: number } = {
+  keys: new Map(),
+  expiresAt: 0,
+};
 
 function isRateLimited(bucketKey: string): boolean {
   const now = Date.now();
@@ -36,7 +53,6 @@ function isRateLimited(bucketKey: string): boolean {
   recent.push(now);
   rateBuckets.set(bucketKey, recent);
 
-  // Prevent unbounded memory growth across warm invocations
   if (rateBuckets.size > 2000) {
     for (const [k, list] of rateBuckets.entries()) {
       if (list.length === 0 || now - list[list.length - 1] >= RATE_WINDOW_MS) {
@@ -54,7 +70,7 @@ function getHeader(req: VercelRequest, name: string): string {
 }
 
 function isAllowedOrigin(origin: string): boolean {
-  if (!origin) return true; // Same-origin requests may omit Origin
+  if (!origin) return true;
   try {
     const u = new URL(origin);
     if (u.protocol === "https:") {
@@ -75,26 +91,115 @@ function isAllowedOrigin(origin: string): boolean {
   return false;
 }
 
-async function verifyFirebaseIdToken(idToken: string): Promise<{ uid: string; emailVerified: boolean } | null> {
-  const apiKey = process.env.FIREBASE_WEB_API_KEY || firebaseConfig.apiKey;
-  if (!apiKey || !idToken || idToken.length > 8192) return null;
+function base64UrlToBytes(input: string): Uint8Array {
+  const base64 = input.replace(/-/g, "+").replace(/_/g, "/");
+  const padded = base64 + "=".repeat((4 - (base64.length % 4)) % 4);
+  const bin = atob(padded);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes;
+}
+
+function decodeBase64UrlJson<T>(segment: string): T | null {
+  try {
+    const text = new TextDecoder().decode(base64UrlToBytes(segment));
+    return JSON.parse(text) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function getFirebaseJwk(kid: string): Promise<GoogleJwk | null> {
+  const now = Date.now();
+  if (jwksCache.expiresAt > now && jwksCache.keys.has(kid)) {
+    return jwksCache.keys.get(kid) || null;
+  }
 
   try {
-    const res = await fetch(
-      `https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=${encodeURIComponent(apiKey)}`,
-      {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ idToken }),
-      },
-    );
+    const res = await fetch(FIREBASE_JWKS_URL);
     if (!res.ok) return null;
-    const data = (await res.json()) as {
-      users?: Array<{ localId?: string; emailVerified?: boolean }>;
+
+    const cc = res.headers.get("cache-control") || "";
+    const maxAgeMatch = cc.match(/max-age=(\d+)/i);
+    const maxAgeSec = maxAgeMatch ? Math.min(86_400, Math.max(300, Number(maxAgeMatch[1]))) : 3600;
+
+    const data = (await res.json()) as { keys?: GoogleJwk[] };
+    const map = new Map<string, GoogleJwk>();
+    for (const k of data.keys || []) {
+      if (k.kid && k.kty === "RSA" && k.n && k.e) {
+        map.set(k.kid, k);
+      }
+    }
+    jwksCache = { keys: map, expiresAt: now + maxAgeSec * 1000 };
+    return map.get(kid) || null;
+  } catch {
+    return null;
+  }
+}
+
+// Cryptographically verifies Firebase Auth ID Token (RS256) against Google's official SecureToken JWKS.
+// Works independently of Firebase Web API Key HTTP Referrer restrictions.
+async function verifyFirebaseIdToken(
+  idToken: string,
+): Promise<{ uid: string; emailVerified: boolean } | null> {
+  if (!idToken || idToken.length > 8192) return null;
+  const parts = idToken.split(".");
+  if (parts.length !== 3) return null;
+
+  const [headerB64, payloadB64, sigB64] = parts;
+  const header = decodeBase64UrlJson<{ alg?: string; kid?: string }>(headerB64);
+  const payload = decodeBase64UrlJson<{
+    aud?: string;
+    iss?: string;
+    sub?: string;
+    exp?: number;
+    iat?: number;
+    auth_time?: number;
+    email_verified?: boolean;
+  }>(payloadB64);
+
+  if (!header || !payload) return null;
+  if (header.alg !== "RS256" || !header.kid) return null;
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (payload.aud !== FIREBASE_PROJECT_ID) return null;
+  if (payload.iss !== FIREBASE_ISSUER) return null;
+  if (typeof payload.sub !== "string" || payload.sub.length === 0 || payload.sub.length > 128) return null;
+  if (typeof payload.exp !== "number" || payload.exp <= nowSec) return null;
+  if (typeof payload.iat !== "number" || payload.iat > nowSec + 300) return null;
+  if (typeof payload.auth_time === "number" && payload.auth_time > nowSec + 300) return null;
+
+  const jwk = await getFirebaseJwk(header.kid);
+  if (!jwk) return null;
+
+  try {
+    const cryptoKey = await crypto.subtle.importKey(
+      "jwk",
+      { kty: jwk.kty, n: jwk.n, e: jwk.e, alg: "RS256", ext: true },
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    const sigBytes = base64UrlToBytes(sigB64);
+    const signingInput = new TextEncoder().encode(`${headerB64}.${payloadB64}`);
+    const sigBuf = sigBytes.buffer.slice(
+      sigBytes.byteOffset,
+      sigBytes.byteOffset + sigBytes.byteLength,
+    ) as ArrayBuffer;
+    const dataBuf = signingInput.buffer.slice(
+      signingInput.byteOffset,
+      signingInput.byteOffset + signingInput.byteLength,
+    ) as ArrayBuffer;
+
+    const valid = await crypto.subtle.verify("RSASSA-PKCS1-v1_5", cryptoKey, sigBuf, dataBuf);
+    if (!valid) return null;
+
+    return {
+      uid: payload.sub,
+      emailVerified: payload.email_verified === true,
     };
-    const user = data.users?.[0];
-    if (!user?.localId) return null;
-    return { uid: user.localId, emailVerified: Boolean(user.emailVerified) };
   } catch {
     return null;
   }
@@ -207,7 +312,10 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  const clientIp = getHeader(req, "x-forwarded-for").split(",")[0]?.trim() || req.socket?.remoteAddress || "unknown";
+  const clientIp =
+    getHeader(req, "x-forwarded-for").split(",")[0]?.trim() ||
+    req.socket?.remoteAddress ||
+    "unknown";
   if (isRateLimited(`uid:${verified.uid}`) || isRateLimited(`ip:${clientIp}`)) {
     res.status(429).json({
       error: "Had penggunaan sementara dicapai (429). Sila tunggu sebentar atau masukkan API Key Gemini sendiri di Tetapan AI.",
