@@ -200,6 +200,26 @@ function levSim(a: string, b: string): number {
   return 1 - levenshtein(a, b) / maxLen;
 }
 
+/** Character bigram Dice similarity — resilient to handwriting letter insertions/swaps */
+function bigramDiceSim(a: string, b: string): number {
+  if (a.length < 2 || b.length < 2) return levSim(a, b);
+  const counts = new Map<string, number>();
+  for (let i = 0; i < a.length - 1; i++) {
+    const bg = a.slice(i, i + 2);
+    counts.set(bg, (counts.get(bg) || 0) + 1);
+  }
+  let matches = 0;
+  for (let i = 0; i < b.length - 1; i++) {
+    const bg = b.slice(i, i + 2);
+    const c = counts.get(bg) || 0;
+    if (c > 0) {
+      matches++;
+      counts.set(bg, c - 1);
+    }
+  }
+  return (2 * matches) / (a.length - 1 + (b.length - 1));
+}
+
 /**
  * Semi-global prefix/substring similarity: how well does `shortStr` match any aligned prefix
  * of `longStr`? Crucial when long student names get slightly clipped at the right edge of the box!
@@ -304,7 +324,7 @@ export function matchNameToRoster(
   const ocrCompact = ocrNorm.replace(/\s+/g, "");
   const ocrSkel = ocrVisualSkeleton(ocrCompact);
 
-  const scored: RosterMatchCandidate[] = [];
+  const scored: Array<RosterMatchCandidate & { rawScore: number; claimed: boolean }> = [];
 
   for (const officialName of roster) {
     const rNorm = normalizeForMatch(officialName);
@@ -315,21 +335,27 @@ export function matchNameToRoster(
     const prefScore = prefixAwareSim(ocrNorm, rNorm);
     const compactScore = prefixAwareSim(ocrCompact, rCompact);
     const skelScore = prefixAwareSim(ocrSkel, rSkel);
+    const diceScore = bigramDiceSim(ocrCompact, rCompact);
 
-    let combined =
-      tokScore * 0.50 +
-      prefScore * 0.22 +
-      compactScore * 0.16 +
-      skelScore * 0.12;
+    const rawScore = Math.min(
+      1,
+      tokScore * 0.45 +
+        prefScore * 0.20 +
+        compactScore * 0.14 +
+        skelScore * 0.11 +
+        diceScore * 0.10,
+    );
 
-    // Very small preference for unscanned students only when scores are near-tied
-    if (alreadyScannedNames && !alreadyScannedNames.has(officialName.toUpperCase())) {
-      combined += 0.015;
-    }
+    const claimed = Boolean(
+      alreadyScannedNames && alreadyScannedNames.has(officialName.toUpperCase()),
+    );
+    const combined = Math.min(1, rawScore + (!claimed && alreadyScannedNames ? 0.02 : 0));
 
     scored.push({
       name: officialName,
-      score: Math.min(1, combined),
+      score: combined,
+      rawScore,
+      claimed,
     });
   }
 
@@ -338,25 +364,52 @@ export function matchNameToRoster(
   const top2 = scored[1];
   const margin = top2 ? top1.score - top2.score : top1.score;
 
-  // Require at least 4 alphabetic chars to trust a roster auto-lock (prevents tiny faded noise like "mat1"
-  // from falsely locking onto a random classmate; short nicknames like "ZIDAN" are 5 chars and pass easily).
+  // Require at least 4 alphabetic chars to trust a roster auto-lock
   const alphaLen = ocrCompact.length;
-  const matched =
+  let chosen = top1;
+  let matched =
     alphaLen >= 4 &&
-    (top1.score >= 0.60 ||
-      (top1.score >= 0.48 && margin >= 0.06) ||
-      (top1.score >= 0.44 && margin >= 0.11));
+    (top1.rawScore >= 0.58 ||
+      (top1.rawScore >= 0.46 && margin >= 0.06) ||
+      (top1.rawScore >= 0.42 && margin >= 0.10));
+
+  // Elimination boost: when other papers in the same class/exam already claimed most roster names,
+  // check the remaining UNCLAIMED roster students (crucial for cursive handwriting among last few papers!).
+  if (!matched && alreadyScannedNames && alreadyScannedNames.size > 0 && alphaLen >= 5) {
+    const unclaimed = scored.filter((s) => !s.claimed);
+    if (unclaimed.length > 0) {
+      const u1 = unclaimed[0];
+      const u2 = unclaimed[1];
+      const uMargin = u2 ? u1.rawScore - u2.rawScore : u1.rawScore;
+      if (
+        u1.rawScore >= 0.40 ||
+        (u1.rawScore >= 0.33 && uMargin >= 0.07) ||
+        (unclaimed.length === 1 && u1.rawScore >= 0.28)
+      ) {
+        chosen = u1;
+        matched = true;
+      }
+    }
+  }
+
+  // Present unclaimed candidates first when tie-breaking suggestions
+  const topCandidates: RosterMatchCandidate[] = [
+    chosen,
+    ...scored.filter((s) => s.name !== chosen.name),
+  ]
+    .slice(0, 3)
+    .map((s) => ({ name: s.name, score: s.score }));
 
   const confidence: "high" | "medium" | "low" =
-    matched && top1.score >= 0.72 ? "high" : matched ? "medium" : "low";
+    matched && chosen.rawScore >= 0.70 ? "high" : matched ? "medium" : "low";
 
   return {
-    finalName: matched ? top1.name : rawOcr,
+    finalName: matched ? chosen.name : rawOcr,
     rawOcr,
     matchedFromRoster: matched,
-    score: top1.score,
+    score: chosen.rawScore,
     confidence,
-    candidates: scored.slice(0, 3),
+    candidates: topCandidates,
   };
 }
 

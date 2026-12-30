@@ -11,7 +11,7 @@
  */
 
 import * as ort from "onnxruntime-web/wasm";
-import { preprocessNameCropForOcr } from "./namePreprocess";
+import { PreprocessedNameImage, preprocessNameLinesForOcr } from "./namePreprocess";
 
 // Serve WASM & ONNX assets from same-origin /ort/ and /ocr/ (cached offline by Workbox)
 ort.env.wasm.wasmPaths = "/ort/";
@@ -98,18 +98,10 @@ function getOcrRuntime(): Promise<OcrRuntime> {
   return runtimePromise;
 }
 
-async function runSinglePass(
+async function decodeSingleLineImage(
   rt: OcrRuntime,
-  rgba: Uint8ClampedArray,
-  width: number,
-  height: number,
-  widthScale: number,
-): Promise<{ text: string; meanConf: number; hasInk: boolean }> {
-  const pre = preprocessNameCropForOcr(rgba, width, height, 48, widthScale);
-  if (!pre.hasInk) {
-    return { text: "", meanConf: 0, hasInk: false };
-  }
-
+  pre: PreprocessedNameImage,
+): Promise<{ text: string; meanConf: number }> {
   const targetH = pre.height;
   const targetW = pre.width;
   const hw = targetH * targetW;
@@ -164,6 +156,38 @@ async function runSinglePass(
   return {
     text: text.trim(),
     meanConf: charCount > 0 ? confSum / charCount : 0,
+  };
+}
+
+async function runSinglePass(
+  rt: OcrRuntime,
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  widthScale: number,
+): Promise<{ text: string; meanConf: number; hasInk: boolean }> {
+  const lines = preprocessNameLinesForOcr(rgba, width, height, 48, widthScale);
+  const validLines = lines.filter((l) => l.hasInk);
+  if (validLines.length === 0) {
+    return { text: "", meanConf: 0, hasInk: false };
+  }
+
+  const decodedParts: string[] = [];
+  let confSum = 0;
+  let confCount = 0;
+
+  for (const lineImg of validLines) {
+    const res = await decodeSingleLineImage(rt, lineImg);
+    if (res.text) {
+      decodedParts.push(res.text);
+      confSum += res.meanConf;
+      confCount++;
+    }
+  }
+
+  return {
+    text: decodedParts.join(" ").trim(),
+    meanConf: confCount > 0 ? confSum / confCount : 0,
     hasInk: true,
   };
 }

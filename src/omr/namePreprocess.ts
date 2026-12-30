@@ -46,8 +46,8 @@ function findInnerBoxBounds(
   }
   const borderThresh = Math.min(165, Math.round(p10 + (p85 - p10) * 0.42));
 
-  // Compute dark fraction AND longest horizontal dark run per row (printed borders are continuous lines,
-  // whereas handwritten names are broken into short letter strokes).
+  // Compute dark fraction AND longest continuous horizontal dark run per row.
+  // Printed rectangle borders have a long uninterrupted run (>=30% width), while handwriting is broken into short strokes.
   const rowDarkFrac = new Float32Array(h);
   const rowMaxRunFrac = new Float32Array(h);
   for (let y = 0; y < h; y++) {
@@ -69,12 +69,12 @@ function findInnerBoxBounds(
   }
 
   const isHorizontalBorderRow = (y: number) =>
-    rowDarkFrac[y] > 0.42 || (rowDarkFrac[y] > 0.28 && rowMaxRunFrac[y] > 0.22);
+    rowMaxRunFrac[y] >= 0.28 || (rowDarkFrac[y] > 0.52 && rowMaxRunFrac[y] >= 0.16);
 
   let y0 = 0;
   let y1 = h - 1;
 
-  // Scan INWARD from top edge: stop as soon as the first printed border band finishes so we never cut into handwriting!
+  // Scan INWARD from top edge: stop as soon as the first printed border band finishes so bold handwriting near y=0 is never cut!
   const topSearchEnd = Math.floor(h * 0.34);
   let sawTopBorder = false;
   let topBorderBottom = -1;
@@ -86,53 +86,74 @@ function findInnerBoxBounds(
       break;
     }
   }
-  if (topBorderBottom >= 0) y0 = Math.min(h - 6, topBorderBottom + 2);
+  if (topBorderBottom >= 0) y0 = Math.min(h - 10, topBorderBottom + 2);
 
-  // Scan INWARD from bottom edge: finds the bottom rectangle border cleanly without ever cutting into letters!
-  const botSearchEnd = Math.max(y0 + Math.floor(h * 0.32), Math.floor(h * 0.62));
-  let sawBotBorder = false;
-  let botBorderTop = -1;
-  for (let y = h - 1; y >= botSearchEnd; y--) {
+  // Scan from bottom UPWARD to 40% height (catches shifted-up boxes whose bottom border sits around y=50..60% above OMR bubbles!)
+  const botSearchMinY = Math.max(y0 + 16, Math.floor(h * 0.40));
+  let bestBotY = -1;
+  let bestBotScore = 0;
+  for (let y = h - 1; y >= botSearchMinY; y--) {
     if (isHorizontalBorderRow(y)) {
-      sawBotBorder = true;
-      botBorderTop = y;
-    } else if (sawBotBorder) {
-      break;
+      const score = rowMaxRunFrac[y] + rowDarkFrac[y] * 0.5;
+      if (score > bestBotScore) {
+        bestBotScore = score;
+        bestBotY = y;
+      }
     }
   }
-  if (botBorderTop > y0 + 8) y1 = Math.max(y0 + 6, botBorderTop - 2);
+  if (bestBotY > y0 + 10) {
+    // Walk upward to top edge of that contiguous printed border line
+    let botBorderTop = bestBotY;
+    while (botBorderTop > botSearchMinY && isHorizontalBorderRow(botBorderTop - 1)) {
+      botBorderTop--;
+    }
+    y1 = Math.max(y0 + 8, botBorderTop - 2);
+  }
 
-  // Vertical projection inside [y0..y1]
+  // Vertical projection inside [y0..y1] using LONGEST CONTINUOUS VERTICAL DARK RUN.
+  // A printed vertical border spans >=62% of box height continuously, whereas 1- or 2-line handwriting has breaks.
   const innerH = Math.max(1, y1 - y0 + 1);
   const colDarkFrac = new Float32Array(w);
+  const colMaxRunFrac = new Float32Array(w);
   for (let x = 0; x < w; x++) {
     let dark = 0;
+    let curRun = 0;
+    let maxRun = 0;
     for (let y = y0; y <= y1; y++) {
-      if (gray[y * w + x] < borderThresh) dark++;
+      if (gray[y * w + x] < borderThresh) {
+        dark++;
+        curRun++;
+        if (curRun > maxRun) maxRun = curRun;
+      } else {
+        curRun = 0;
+      }
     }
     colDarkFrac[x] = dark / innerH;
+    colMaxRunFrac[x] = maxRun / innerH;
   }
 
   let x0 = 0;
   let x1 = w - 1;
 
-  const leftSearchEnd = Math.floor(w * 0.28);
+  // Left scan: only inside left 22% (removes "By Sir Halim" badge + left box border, never touches student first name!)
+  const leftSearchEnd = Math.floor(w * 0.22);
   let leftBorderRight = -1;
   for (let x = 0; x < leftSearchEnd; x++) {
-    if (colDarkFrac[x] > 0.55) leftBorderRight = x;
+    if (colMaxRunFrac[x] >= 0.55 || (colDarkFrac[x] >= 0.72 && x < Math.floor(w * 0.16))) {
+      leftBorderRight = x;
+    }
   }
   if (leftBorderRight >= 0) {
     let cur = leftBorderRight;
-    while (cur < leftSearchEnd + 4 && cur < w - 8 && colDarkFrac[cur] > 0.35) cur++;
-    x0 = Math.min(w - 8, cur + 2);
+    while (cur < leftSearchEnd + 3 && cur < w - 10 && colMaxRunFrac[cur] >= 0.42) cur++;
+    x0 = Math.min(w - 10, cur + 2);
   }
 
-  // On 40-question sheets, both the right name-box border (~85%) and next-box edge (~95%) may appear.
-  // Pick the leftmost tall vertical bar inside [74%..100%] so both borders are trimmed cleanly.
-  const rightSearchStart = Math.max(x0 + 16, Math.floor(w * 0.74));
+  // Right scan: leftmost continuous vertical border bar inside [72%..100%] (strips both right box edge & adjacent Kelas box!)
+  const rightSearchStart = Math.max(x0 + 16, Math.floor(w * 0.72));
   let rightBorderLeft = -1;
   for (let x = rightSearchStart; x < w; x++) {
-    if (colDarkFrac[x] > 0.65) {
+    if (colMaxRunFrac[x] >= 0.58 || colDarkFrac[x] >= 0.75) {
       rightBorderLeft = x;
       break;
     }
@@ -328,62 +349,42 @@ function enhanceHandwritingGray(gray: Uint8Array, w: number, h: number): {
   };
 }
 
-/**
- * Full preprocessing pipeline targeting PP-OCRv5 mobile recognition (`height = 48`).
- */
-export function preprocessNameCropForOcr(
-  rgba: Uint8ClampedArray,
-  width: number,
-  height: number,
-  targetHeight: number = 48,
-  widthScale: number = 1.12,
-): PreprocessedNameImage {
-  const gray = new Uint8Array(width * height);
-  for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
-    gray[i] = Math.round(0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]);
-  }
-
-  // 1. Rough inner box bounds
-  const { x0, y0, x1, y1 } = findInnerBoxBounds(gray, width, height);
-  const cw = Math.max(8, x1 - x0 + 1);
-  const ch = Math.max(8, y1 - y0 + 1);
-
-  const cropped = new Uint8Array(cw * ch);
-  for (let y = 0; y < ch; y++) {
-    const srcOff = (y0 + y) * width + x0;
-    cropped.set(gray.subarray(srcOff, srcOff + cw), y * cw);
-  }
-
-  // 2. Illumination normalization + faint pencil stretch + connected-component border cleanup
-  const { out: enh, hasInk, inkCoverage } = enhanceHandwritingGray(cropped, cw, ch);
-
-  if (!hasInk) {
-    const empty = new Uint8ClampedArray(64 * targetHeight * 4);
-    empty.fill(255);
-    return { rgba: empty, width: 64, height: targetHeight, hasInk: false, inkCoverage: 0 };
-  }
-
-  // 3. Tight ink bounding box (ignore isolated 1px speckles)
+function cropAndResampleGrayBand(
+  enh: Uint8Array,
+  cw: number,
+  ch: number,
+  bandMinY: number,
+  bandMaxY: number,
+  targetHeight: number,
+  widthScale: number,
+): PreprocessedNameImage | null {
+  const inkThresh = 205;
+  let minY = bandMaxY + 1;
+  let maxY = bandMinY - 1;
   let minX = cw;
   let maxX = -1;
-  let minY = ch;
-  let maxY = -1;
-  const inkThresh = 205;
+  let inkPixels = 0;
 
-  for (let y = 0; y < ch; y++) {
+  for (let y = Math.max(0, bandMinY); y <= Math.min(ch - 1, bandMaxY); y++) {
     let rowHits = 0;
     const off = y * cw;
     for (let x = 0; x < cw; x++) {
-      if (enh[off + x] < inkThresh) rowHits++;
+      if (enh[off + x] < inkThresh) {
+        rowHits++;
+        inkPixels++;
+      }
     }
     if (rowHits >= 2) {
       if (y < minY) minY = y;
       if (y > maxY) maxY = y;
     }
   }
+
+  if (maxY < minY || inkPixels < 8) return null;
+
   for (let x = 0; x < cw; x++) {
     let colHits = 0;
-    for (let y = Math.max(0, minY); y <= Math.min(ch - 1, maxY); y++) {
+    for (let y = minY; y <= maxY; y++) {
       if (enh[y * cw + x] < inkThresh) colHits++;
     }
     if (colHits >= 1) {
@@ -392,17 +393,12 @@ export function preprocessNameCropForOcr(
     }
   }
 
-  if (maxX <= minX || maxY <= minY) {
-    minX = 0;
-    maxX = cw - 1;
-    minY = 0;
-    maxY = ch - 1;
-  }
+  if (maxX <= minX) return null;
 
   const inkW = maxX - minX + 1;
   const inkH = maxY - minY + 1;
+  if (inkW < 6 || inkH < 4) return null;
 
-  // Tight vertical padding (3px) keeps letters tall (~42/48 px) so PP-OCRv5 gets full CTC width!
   const padY = Math.max(3, Math.round(inkH * 0.14));
   const padX = Math.max(8, Math.round(inkH * 0.28));
   const outW = inkW + padX * 2;
@@ -418,7 +414,6 @@ export function preprocessNameCropForOcr(
   const finalH = targetHeight;
   const finalW = Math.max(64, Math.min(960, Math.round((outW / outH) * finalH * widthScale)));
 
-  // Bilinear resample to exact (finalW x finalH) RGBA
   const outRgba = new Uint8ClampedArray(finalW * finalH * 4);
   const scaleX = (outW - 1) / Math.max(1, finalW - 1);
   const scaleY = (outH - 1) / Math.max(1, finalH - 1);
@@ -451,6 +446,168 @@ export function preprocessNameCropForOcr(
     width: finalW,
     height: finalH,
     hasInk: true,
-    inkCoverage,
+    inkCoverage: inkPixels / Math.max(1, cw * (bandMaxY - bandMinY + 1)),
   };
+}
+
+/**
+ * Detects whether a student wrote their name across 2 stacked horizontal lines inside the name box,
+ * and returns a clean split row index if a genuine ink valley separates Line 1 and Line 2.
+ */
+function findTwoLineSplitRow(enh: Uint8Array, cw: number, minY: number, maxY: number): number {
+  const inkH = maxY - minY + 1;
+  if (inkH < 22) return -1;
+
+  const inkThresh = 200;
+  const rowCounts = new Float32Array(inkH);
+  let totalInk = 0;
+  for (let i = 0; i < inkH; i++) {
+    const off = (minY + i) * cw;
+    let c = 0;
+    for (let x = 0; x < cw; x++) {
+      if (enh[off + x] < inkThresh) c++;
+    }
+    rowCounts[i] = c;
+    totalInk += c;
+  }
+  if (totalInk < 40) return -1;
+
+  // Light 3-row smoothing to ignore 1px descender bridges
+  const smooth = new Float32Array(inkH);
+  for (let i = 0; i < inkH; i++) {
+    const a = rowCounts[Math.max(0, i - 1)];
+    const b = rowCounts[i];
+    const c = rowCounts[Math.min(inkH - 1, i + 1)];
+    smooth[i] = (a + 2 * b + c) / 4;
+  }
+
+  const startI = Math.floor(inkH * 0.28);
+  const endI = Math.ceil(inkH * 0.74);
+
+  let bestI = -1;
+  let bestVal = Infinity;
+  for (let i = startI; i <= endI; i++) {
+    if (smooth[i] < bestVal) {
+      bestVal = smooth[i];
+      bestI = i;
+    }
+  }
+  if (bestI < 0) return -1;
+
+  let peakTop = 0;
+  let topInk = 0;
+  for (let i = 0; i < bestI; i++) {
+    if (smooth[i] > peakTop) peakTop = smooth[i];
+    topInk += rowCounts[i];
+  }
+  let peakBot = 0;
+  let botInk = 0;
+  for (let i = bestI + 1; i < inkH; i++) {
+    if (smooth[i] > peakBot) peakBot = smooth[i];
+    botInk += rowCounts[i];
+  }
+
+  const minPeak = Math.min(peakTop, peakBot);
+  const topFrac = topInk / totalInk;
+  const botFrac = botInk / totalInk;
+
+  // Require both top & bottom bands to contain real writing separated by a deep horizontal valley
+  if (
+    minPeak >= 8 &&
+    topFrac >= 0.22 &&
+    botFrac >= 0.10 &&
+    bestVal <= minPeak * 0.28
+  ) {
+    return minY + bestI;
+  }
+  return -1;
+}
+
+/**
+ * Multi-line-aware preprocessing pipeline for PP-OCRv5 mobile recognition (`height = 48`).
+ * Returns 1 image for single-line names, or 2 independently scaled 48px images when a student
+ * wrote their long name across 2 stacked lines inside the box!
+ */
+export function preprocessNameLinesForOcr(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  targetHeight: number = 48,
+  widthScale: number = 1.12,
+): PreprocessedNameImage[] {
+  const gray = new Uint8Array(width * height);
+  for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+    gray[i] = Math.round(0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]);
+  }
+
+  // 1. Clean inner box bounds (strips top/bottom/left/right printed borders + side badge)
+  const { x0, y0, x1, y1 } = findInnerBoxBounds(gray, width, height);
+  const cw = Math.max(8, x1 - x0 + 1);
+  const ch = Math.max(8, y1 - y0 + 1);
+
+  const cropped = new Uint8Array(cw * ch);
+  for (let y = 0; y < ch; y++) {
+    const srcOff = (y0 + y) * width + x0;
+    cropped.set(gray.subarray(srcOff, srcOff + cw), y * cw);
+  }
+
+  // 2. Illumination normalization + faint pencil stretch + connected-component border cleanup
+  const { out: enh, hasInk } = enhanceHandwritingGray(cropped, cw, ch);
+  if (!hasInk) {
+    const empty = new Uint8ClampedArray(64 * targetHeight * 4);
+    empty.fill(255);
+    return [{ rgba: empty, width: 64, height: targetHeight, hasInk: false, inkCoverage: 0 }];
+  }
+
+  // 3. Find overall ink vertical extent
+  const inkThresh = 205;
+  let minY = ch;
+  let maxY = -1;
+  for (let y = 0; y < ch; y++) {
+    let hits = 0;
+    const off = y * cw;
+    for (let x = 0; x < cw; x++) {
+      if (enh[off + x] < inkThresh) hits++;
+    }
+    if (hits >= 2) {
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  if (maxY <= minY) {
+    minY = 0;
+    maxY = ch - 1;
+  }
+
+  // 4. Check for 2 stacked lines of handwriting inside the box
+  const splitY = findTwoLineSplitRow(enh, cw, minY, maxY);
+  if (splitY > minY + 5 && splitY < maxY - 5) {
+    const line1 = cropAndResampleGrayBand(enh, cw, ch, minY, splitY, targetHeight, widthScale);
+    const line2 = cropAndResampleGrayBand(enh, cw, ch, splitY + 1, maxY, targetHeight, widthScale);
+    if (line1 && line2) {
+      return [line1, line2];
+    }
+  }
+
+  const single = cropAndResampleGrayBand(enh, cw, ch, minY, maxY, targetHeight, widthScale);
+  if (single) return [single];
+
+  const empty = new Uint8ClampedArray(64 * targetHeight * 4);
+  empty.fill(255);
+  return [{ rgba: empty, width: 64, height: targetHeight, hasInk: false, inkCoverage: 0 }];
+}
+
+/**
+ * Full preprocessing pipeline targeting PP-OCRv5 mobile recognition (`height = 48`).
+ * Kept for single-strip callers; delegates to `preprocessNameLinesForOcr`.
+ */
+export function preprocessNameCropForOcr(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  targetHeight: number = 48,
+  widthScale: number = 1.12,
+): PreprocessedNameImage {
+  const lines = preprocessNameLinesForOcr(rgba, width, height, targetHeight, widthScale);
+  return lines[0];
 }

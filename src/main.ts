@@ -1835,10 +1835,24 @@ document
     if (!rekod.imejNama || !btnOcr) return;
     btnOcr.disabled = true;
     btnOcr.innerText = "Membaca OCR Lokal...";
+    const claimedNames = new Set<string>(
+      (window.senaraiRekodKelas || [])
+        .filter(
+          (r: any) =>
+            r.id !== rekod.id &&
+            (r.pentaksiranId || "umum") === (rekod.pentaksiranId || "umum") &&
+            (r.kelas || "Kelas Umum").trim().toLowerCase() ===
+              (rekod.kelas || window.kelasSemasa || "Kelas Umum").trim().toLowerCase() &&
+            r.namaDariRoster &&
+            r.namaDiramal,
+        )
+        .map((r: any) => String(r.namaDiramal).toUpperCase()),
+    );
     const res = await recognizeStudentNameFromDataUrl(
       rekod.imejNama,
       rekod.kelas || window.kelasSemasa || "Kelas Umum",
       window.currentUser || "local",
+      claimedNames,
     );
     if (res && res.finalName) {
       rekod.namaDiramal = res.finalName;
@@ -3594,34 +3608,40 @@ async function jalankanOcrPukalRekod(targetRecords: any[]) {
   if (progText) progText.innerText = `Memulakan enjin OCR lokal (0 / ${queue.length})...`;
   kemaskiniBarOcrPukal(getFilteredAnalisisRecords());
 
-  // Seed already-matched names per class so duplicate tie-breaking stays accurate
-  const matchedByClass = new Map<string, Set<string>>();
+  // Seed already-matched names scoped strictly by (pentaksiranId + kelas) so different exams never collide!
+  const getScopeKey = (r: any) =>
+    `${String(r?.pentaksiranId || "umum")}::${String(r?.kelas || window.kelasSemasa || "Kelas Umum").trim().toLowerCase()}`;
+
+  const matchedByScope = new Map<string, Set<string>>();
+  const queueIds = new Set(queue.map((r: any) => r.id));
   for (const r of window.senaraiRekodKelas || []) {
-    if (r?.namaDiramal && r?.namaDariRoster) {
-      const k = (r.kelas || "Kelas Umum").trim().toLowerCase();
-      if (!matchedByClass.has(k)) matchedByClass.set(k, new Set());
-      matchedByClass.get(k)!.add(String(r.namaDiramal).toUpperCase());
+    if (!queueIds.has(r?.id) && r?.namaDiramal && r?.namaDariRoster) {
+      const sk = getScopeKey(r);
+      if (!matchedByScope.has(sk)) matchedByScope.set(sk, new Set());
+      matchedByScope.get(sk)!.add(String(r.namaDiramal).toUpperCase());
     }
   }
 
   let updatedCount = 0;
   let rosterMatchCount = 0;
+  const pass2Pending: any[] = [];
 
   try {
+    // Pass 1: Run local PP-OCRv5 on all queued strips and lock confident roster matches first
     for (let i = 0; i < queue.length; i++) {
       if (cancelBatchOcrRequested) break;
 
       const rekod = queue[i];
       const kelas = rekod.kelas || window.kelasSemasa || "Kelas Umum";
-      const kKey = kelas.trim().toLowerCase();
-      if (!matchedByClass.has(kKey)) matchedByClass.set(kKey, new Set());
-      const usedSet = matchedByClass.get(kKey)!;
+      const sk = getScopeKey(rekod);
+      if (!matchedByScope.has(sk)) matchedByScope.set(sk, new Set());
+      const usedSet = matchedByScope.get(sk)!;
 
       if (progText) {
         progText.innerText = `Membaca nama ${i + 1} / ${queue.length} (OCR Lokal)...`;
       }
       if (progBar) {
-        progBar.style.width = `${Math.max(5, Math.round(((i + 1) / queue.length) * 100))}%`;
+        progBar.style.width = `${Math.max(5, Math.round(((i + 1) / queue.length) * 95))}%`;
       }
 
       const res = await recognizeStudentNameFromDataUrl(
@@ -3637,14 +3657,18 @@ async function jalankanOcrPukalRekod(targetRecords: any[]) {
         },
       );
 
-      if (res && (res.finalName || res.candidates.length > 0)) {
-        rekod.namaDiramal = res.finalName || rekod.namaDiramal;
+      if (res && (res.finalName || res.rawOcr || res.candidates.length > 0)) {
         rekod.namaOcrMentah = res.rawOcr;
-        rekod.namaDariRoster = res.matchedFromRoster;
         rekod.namaCalonCadangan = res.candidates;
         if (res.matchedFromRoster && res.finalName) {
+          rekod.namaDiramal = res.finalName;
+          rekod.namaDariRoster = true;
           usedSet.add(res.finalName.toUpperCase());
           rosterMatchCount++;
+        } else {
+          rekod.namaDiramal = res.finalName || rekod.namaDiramal;
+          rekod.namaDariRoster = false;
+          if (res.rawOcr) pass2Pending.push(rekod);
         }
         updatedCount++;
         syncRekodKeCloud(rekod).catch(() => {});
@@ -3655,6 +3679,45 @@ async function jalankanOcrPukalRekod(targetRecords: any[]) {
         simpanRekodLokal();
         paparAnalisisUI();
       }
+    }
+
+    // Pass 2: Remaining-roster elimination for any hard cursive strips after all high-confidence sheets claimed their names
+    if (!cancelBatchOcrRequested && pass2Pending.length > 0) {
+      if (progText) progText.innerText = `Memadankan baki ${pass2Pending.length} nama dengan roster...`;
+      let progressMade = true;
+      while (progressMade) {
+        progressMade = false;
+        let bestIdx = -1;
+        let bestRes: ReturnType<typeof matchNameToRoster> | null = null;
+
+        for (let idx = 0; idx < pass2Pending.length; idx++) {
+          const r = pass2Pending[idx];
+          if (r.namaDariRoster || !r.namaOcrMentah) continue;
+          const kelas = r.kelas || window.kelasSemasa || "Kelas Umum";
+          const roster = loadClassRoster(window.currentUser || "local", kelas);
+          if (roster.length === 0) continue;
+          const usedSet = matchedByScope.get(getScopeKey(r)) || new Set<string>();
+          const m = matchNameToRoster(r.namaOcrMentah, roster, usedSet);
+          if (m.matchedFromRoster && (!bestRes || m.score > bestRes.score)) {
+            bestRes = m;
+            bestIdx = idx;
+          }
+        }
+
+        if (bestIdx >= 0 && bestRes && bestRes.finalName) {
+          const r = pass2Pending[bestIdx];
+          r.namaDiramal = bestRes.finalName;
+          r.namaDariRoster = true;
+          r.namaCalonCadangan = bestRes.candidates;
+          const sk = getScopeKey(r);
+          if (!matchedByScope.has(sk)) matchedByScope.set(sk, new Set());
+          matchedByScope.get(sk)!.add(bestRes.finalName.toUpperCase());
+          rosterMatchCount++;
+          syncRekodKeCloud(r).catch(() => {});
+          progressMade = true;
+        }
+      }
+      if (progBar) progBar.style.width = "100%";
     }
   } finally {
     isBatchOcrRunning = false;
