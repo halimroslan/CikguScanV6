@@ -7,7 +7,7 @@ budget_tokens: 1000
 > Single source of truth: `PROJECT_FLOW.md` dan `ROADMAP.md`
 > Live PWA: https://cikguscan.vercel.app/
 > GitHub: https://github.com/halimroslan/CikguScanV6
-> Last updated: 2026-11-01
+> Last updated: 2026-12-30
 
 ---
 
@@ -36,6 +36,15 @@ budget_tokens: 1000
 - Pengiraan Indeks Kesukaran ($p$) dan Indeks Diskriminasi ($d$) berserta peratusan pemilih distraktor pilihan jawapan (A, B, C, D, Batal/Kosong).
 - Peningkatan laporan cetakan PDF A4 rasmi: Kad metrik KPI kelas (Purata, Kelulusan %, Cemerlang, Intervensi), senarai murid cemerlang & intervensi, analisis item lengkap, dan ruangan tandatangan pentadbir.
 - Sandaran penuh kod sumber diselaraskan ke `/Users/halimroslan/NEW CIDS SUITES PRO/CikguScan_Pre_Phase5_Backup_20261101/`.
+
+### Enjin Imbasan OMR Native-Parity v7.0 (6-Fiducial + ImgWarp + DTrans 55-Ciri + LIBSVM RBF)
+- Seni bina pengimbasan OMR dinaik taraf sepenuhnya melalui modul baharu `src/omr/` (`squareFinder.ts`, `warpEngine.ts`, `dtransEngine.ts`, `svmClassifier.ts`, `svmModelData.ts`, `omrScanner.ts`).
+- Pengesanan 6 marker fiducial (`[TL, ML, BL, TR, MR, BR]`) dengan GaussianBlur + Otsu + penapisan interior gelap + pemulihan unjuran 4-bucu-ke-6-marker + kawalan ketajaman Laplacian (`getSharpness2023` + `SharpnessTracker`).
+- Tangkapan kamera pada resolusi natif `<video>` (sehingga 1920×1080), pembetulan homografi 6-titik DLT, `CurveCheck`, dan pembetulan kertas melengkung 14-segitiga (`ImgWarp`).
+- Pengekstrakan 55 ciri `DTrans` berserta kunci pusat bulatan (*circle-ring matched filter*) dan pengelas LIBSVM RBF (`svmcombo` 1,798 SV + `svmglare` 867 SV).
+- Pembetulan geometri padding CSS menegak (`p-[6%]` / `p-[5%]` terhadap `boxW`) bagi templat 10/20/30/40 soalan serta ralat sintaks eksport Excel/PDF sedia ada.
+- Disahkan 430/430 soalan (100.00%) merentas 14 senario tekanan sintetik SVG+`sharp` dan `npm run build` lulus tanpa ralat.
+- Sandaran penuh kod sumber diselaraskan ke `/Users/halimroslan/NEW CIDS SUITES PRO/CikguScan_Pre_OMR_SVM_Engine_Backup_20261230`.
 
 ---
 

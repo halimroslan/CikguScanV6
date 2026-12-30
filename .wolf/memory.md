@@ -50,3 +50,18 @@ description: chronological action log per session, consolidated weekly
   - Git commit: `417657c`
   - Push: `https://github.com/halimroslan/CikguScanV6.git` (main)
   - Vercel Production: `https://cikguscan.vercel.app` (Siap dalam 20s).
+
+
+## [2026-12-30] Naik Taraf Enjin OMR v7.0 (6-Fiducial + ImgWarp + DTrans 55-Ciri + LIBSVM RBF)
+- **Sandaran Mandatori:** `/Users/halimroslan/NEW CIDS SUITES PRO/CikguScan_Pre_OMR_SVM_Engine_Backup_20261230`.
+- **Modul Baharu (`src/omr/`):**
+  - `squareFinder.ts`: Pengesan petak hitam fiducial (GaussianBlur 5×5/9×9 + Otsu + penapisan interior `<72.0`).
+  - `warpEngine.ts`: Pengukur ketajaman Laplacian (`computeSharpness2023` + `SharpnessTracker`), homografi DLT ternormal 6-titik, `checkSheetCurve`, dan `refineWithPiecewiseTriangleWarp` (jaringan 14-segitiga untuk kertas melengkung).
+  - `dtransEngine.ts`: Pengekstrakan 55 ciri `DTrans` (ambang latar anulus tempatan, kunci pusat bulatan matched-filter, ring Bresenham, dan statistik taburan soalan/jiran/kertas/huruf-sama).
+  - `svmClassifier.ts` & `svmModelData.ts`: Penilai LIBSVM C-SVC RBF dengan model `svmcombo` (1,798 SV) dan `svmglare` (867 SV) berkod Float16/Float32 (0 ralat tanda berbanding Float64).
+  - `omrScanner.ts`: Integrasi templat kanonikal CikguScan 10/20/30/40 (skala automatik jejari bulatan `r ≈ 11.8 px`, padding CSS tepat terhadap `boxW`, dan pemulihan unjuran 4-ke-6 marker).
+- **Integrasi `src/main.ts`:**
+  - `renderFrameKamera`, `lukisPanduan`, `semakAutoSnap`: indikator kunci hijau/biru bagi 6 marker + kawalan ketajaman masa nyata.
+  - `tangkapDanTanda` & `analisisImej`: tangkapan resolusi natif `<video>` (sehingga 1920×1080), paparan `canvas-debug` kertas diluruskan + bulatan terkunci, keratan nama dari helaian lurus untuk OCR tulisan tangan `verifikasiAI`, dan keutamaan markah OMR SVM tempatan apabila `>=4` marker dikunci tanpa silau.
+  - Pembetulan ralat sintaks baris pendua sedia ada dalam `eksportExcel()` dan `eksportPDF()`.
+- **Verifikasi:** `npm run build` berjaya (1.90s), 0 ralat TypeScript dalam `src/`, dan 430/430 (100.00%) ketepatan merentas 14 senario tekanan (Susun Atur 10/20/30/40, senget, bengkok, bayang, kabur, hingar, JPEG 70, padaman, tanda berganda, kosong).
