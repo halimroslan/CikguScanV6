@@ -97,6 +97,13 @@ service cloud.firestore {
              (!('imejNama' in data) || data.imejNama == null || (data.imejNama is string && data.imejNama.size() <= 500000));
     }
 
+    function isValidRoster(data) {
+      return data.keys().hasOnly(['kelas', 'names', 'updatedAt']) &&
+             data.keys().hasAll(['kelas', 'names']) &&
+             data.kelas is string && data.kelas.size() > 0 && data.kelas.size() <= 100 &&
+             data.names is list && data.names.size() <= 150;
+    }
+
     match /users/{userId} {
       allow read: if isVerifiedEmail() && (request.auth.uid == userId || isAdmin());
       allow delete: if isAdmin();
@@ -128,6 +135,14 @@ service cloud.firestore {
                                  request.auth.uid == userId &&
                                  isValidId(docId) &&
                                  isValidRekod(incoming());
+      }
+
+      match /rosters/{docId} {
+        allow read, delete: if isVerifiedEmail() && request.auth.uid == userId;
+        allow create, update: if isVerifiedEmail() &&
+                                 request.auth.uid == userId &&
+                                 isValidId(docId) &&
+                                 isValidRoster(incoming());
       }
     }
 

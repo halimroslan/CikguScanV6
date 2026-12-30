@@ -89,8 +89,12 @@ export function parseRosterText(rawText: string): string[] {
       candidate = cols.reduce((best, cur) => (cur.length > best.length ? cur : best), cols[0]);
     }
 
-    // Strip leading list numbers like "1.", "01)", "12 - ", "12 "
-    candidate = candidate.replace(/^\s*\d+\s*[\.\)\-:]\s*/, "").replace(/^\s*\d+\s+(?=[A-Za-z])/, "").trim();
+    // Strip leading bullets or list numbers like "- ", "* ", "1.", "01)", "12 - ", "12 "
+    candidate = candidate
+      .replace(/^\s*[-*•]+\s*/, "")
+      .replace(/^\s*\d+\s*[\.\)\-:]\s*/, "")
+      .replace(/^\s*\d+\s+(?=[A-Za-z])/, "")
+      .trim();
     candidate = candidate.replace(/\s{2,}/g, " ");
 
     const upper = candidate.toUpperCase();
@@ -359,6 +363,19 @@ export function matchNameToRoster(
 // ==========================================
 // LOCAL ROSTER STORAGE HELPERS
 // ==========================================
+
+export function rosterDocId(kelas: string): string {
+  const norm = (kelas || "kelas_umum").trim().toLowerCase();
+  const slug = norm.replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 64);
+  // Deterministic 32-bit FNV-1a suffix avoids slug collisions (e.g. "5-A" vs "5 A")
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < norm.length; i++) {
+    hash ^= norm.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  const hex = (hash >>> 0).toString(16).padStart(8, "0");
+  return `${slug || "kelas"}_${hex}`;
+}
 
 function rosterStorageKey(userKey: string, kelas: string): string {
   const safeUser = (userKey || "local").trim();

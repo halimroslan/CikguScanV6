@@ -30,8 +30,15 @@ interface GoogleJwk {
 }
 
 const MAX_PROMPT_CHARS = 24_000;
+const MAX_IMAGE_BASE64_CHARS = 2_500_000; // ~1.8 MB binary max
+const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const RATE_MAX_REQUESTS = 25;
+
+interface ImageAttachment {
+  base64: string;
+  mimeType: string;
+}
 
 // Warm-instance sliding-window rate limiter per verified UID / IP
 const rateBuckets = new Map<string, number[]>();
@@ -219,7 +226,22 @@ function collectServerKeys(): { geminiKeys: string[]; openRouterKey: string } {
   return { geminiKeys, openRouterKey };
 }
 
-async function callGemini(apiKey: string, model: string, prompt: string): Promise<string> {
+async function callGemini(
+  apiKey: string,
+  model: string,
+  prompt: string,
+  image?: ImageAttachment,
+): Promise<string> {
+  const parts: Array<Record<string, unknown>> = [{ text: prompt }];
+  if (image) {
+    parts.push({
+      inline_data: {
+        mime_type: image.mimeType,
+        data: image.base64,
+      },
+    });
+  }
+
   const res = await fetch(
     `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
     {
@@ -229,7 +251,7 @@ async function callGemini(apiKey: string, model: string, prompt: string): Promis
         "x-goog-api-key": apiKey,
       },
       body: JSON.stringify({
-        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        contents: [{ role: "user", parts }],
       }),
     },
   );
@@ -245,13 +267,27 @@ async function callGemini(apiKey: string, model: string, prompt: string): Promis
   const data = (await res.json()) as {
     candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
   };
-  const parts = data.candidates?.[0]?.content?.parts || [];
-  const text = parts.map((p) => p.text || "").join("").trim();
+  const outParts = data.candidates?.[0]?.content?.parts || [];
+  const text = outParts.map((p) => p.text || "").join("").trim();
   if (!text) throw new Error("Empty Gemini response");
   return text;
 }
 
-async function callOpenRouter(apiKey: string, prompt: string): Promise<string> {
+async function callOpenRouter(
+  apiKey: string,
+  prompt: string,
+  image?: ImageAttachment,
+): Promise<string> {
+  const userContent = image
+    ? [
+        { type: "text", text: prompt },
+        {
+          type: "image_url",
+          image_url: { url: `data:${image.mimeType};base64,${image.base64}` },
+        },
+      ]
+    : prompt;
+
   const res = await fetch("https://openrouter.ai/api/v1/chat/completions", {
     method: "POST",
     headers: {
@@ -262,8 +298,8 @@ async function callOpenRouter(apiKey: string, prompt: string): Promise<string> {
     },
     body: JSON.stringify({
       model: "google/gemini-2.5-flash",
-      messages: [{ role: "user", content: prompt }],
-      temperature: 0.7,
+      messages: [{ role: "user", content: userContent }],
+      temperature: image ? 0.1 : 0.7,
     }),
   });
 
@@ -345,6 +381,30 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
+  let image: ImageAttachment | undefined;
+  if (parsedBody.imageBase64 !== undefined && parsedBody.imageBase64 !== null) {
+    if (typeof parsedBody.imageBase64 !== "string" || typeof parsedBody.imageMimeType !== "string") {
+      res.status(400).json({ error: "Format lampiran imej tidak sah." });
+      return;
+    }
+    const rawMime = parsedBody.imageMimeType.trim().toLowerCase();
+    const normMime = rawMime === "image/jpg" ? "image/jpeg" : rawMime;
+    if (!ALLOWED_IMAGE_MIMES.has(normMime)) {
+      res.status(400).json({ error: "Jenis imej tidak disokong (guna JPEG, PNG atau WebP)." });
+      return;
+    }
+    const cleanedB64 = parsedBody.imageBase64.replace(/\s+/g, "");
+    if (cleanedB64.length === 0 || cleanedB64.length > MAX_IMAGE_BASE64_CHARS) {
+      res.status(413).json({ error: "Saiz imej terlalu besar (had maksimum ~1.8 MB)." });
+      return;
+    }
+    if (!/^[A-Za-z0-9+/=]+$/.test(cleanedB64)) {
+      res.status(400).json({ error: "Data imej Base64 tidak sah." });
+      return;
+    }
+    image = { base64: cleanedB64, mimeType: normMime };
+  }
+
   const { geminiKeys, openRouterKey } = collectServerKeys();
   if (geminiKeys.length === 0 && !openRouterKey) {
     res.status(503).json({
@@ -360,7 +420,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
   for (const key of geminiKeys) {
     for (const model of geminiModels) {
       try {
-        const text = await callGemini(key, model, prompt);
+        const text = await callGemini(key, model, prompt, image);
         res.status(200).json({ text });
         return;
       } catch (err: any) {
@@ -373,7 +433,7 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
 
   if (openRouterKey) {
     try {
-      const text = await callOpenRouter(openRouterKey, prompt);
+      const text = await callOpenRouter(openRouterKey, prompt, image);
       res.status(200).json({ text });
       return;
     } catch (err: any) {

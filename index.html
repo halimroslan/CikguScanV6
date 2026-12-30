@@ -1173,44 +1173,7 @@
             >
               <option value="Kelas Umum">Kelas Umum</option>
             </select>
-            <p class="text-[11px] text-gray-400 text-center mt-2">Tambah kelas baharu di tab skema (butang ungu).</p>
-          </div>
-
-          <div class="bg-white border border-gray-200 rounded-2xl p-3.5">
-            <div class="flex items-center justify-between gap-2">
-              <div class="min-w-0">
-                <div class="text-xs font-bold text-apple-text">Roster Nama Murid (OCR Lokal)</div>
-                <div id="roster-count-badge" class="text-[11px] text-gray-500 mt-0.5">0 murid disimpan</div>
-              </div>
-              <button
-                type="button"
-                id="btn-toggle-roster"
-                class="text-xs font-semibold text-apple-blue bg-blue-50 hover:bg-blue-100 px-3 py-1.5 rounded-full transition-all shrink-0"
-              >
-                Urus Roster
-              </button>
-            </div>
-            <div id="panel-roster-kelas" class="hidden mt-3 pt-3 border-t border-gray-100 flex flex-col gap-2">
-              <p class="text-[11px] text-gray-500 leading-snug">
-                Tampal senarai nama murid (APDM / Excel, 1 nama setiap baris) untuk padanan ejaan <strong>verbatim 100%</strong> tanpa AI.
-              </p>
-              <textarea
-                id="input-roster-kelas"
-                rows="5"
-                placeholder="Contoh:&#10;1. AHMADEN NIYAD BIN AHMAD&#10;2. NUR AUNI INSYIRAH BINTI AZRI&#10;3. MUHAMMAD HAZIQ IKHWAN"
-                class="w-full p-2.5 text-xs rounded-xl border border-gray-300 focus:ring-2 focus:ring-apple-blue outline-none font-mono bg-gray-50 resize-y"
-              ></textarea>
-              <div class="flex items-center justify-between gap-2">
-                <span id="roster-save-status" class="text-[11px] text-emerald-600 font-medium"></span>
-                <button
-                  type="button"
-                  id="btn-simpan-roster"
-                  class="text-xs font-semibold bg-emerald-600 text-white hover:bg-emerald-700 px-3.5 py-1.5 rounded-xl transition-all active:scale-95"
-                >
-                  Simpan Roster
-                </button>
-              </div>
-            </div>
+            <p class="text-[11px] text-gray-400 text-center mt-2">Tambah kelas &amp; urus roster nama murid di tab Pentaksiran → Senarai Kelas.</p>
           </div>
         </div>
         <div
@@ -1269,6 +1232,112 @@
             class="bg-purple-600 text-white py-3 rounded-[14px] font-medium hover:bg-purple-700 transition-all active:scale-[0.98]"
           >
             Simpan
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- MODAL URUS ROSTER KELAS -->
+    <div
+      id="modal-roster-kelas"
+      class="fixed inset-0 z-[120] bg-black/60 hidden flex-col justify-center items-center transition-opacity no-print backdrop-blur-sm px-4"
+    >
+      <div
+        class="bg-white w-full max-w-md max-h-[90vh] rounded-[24px] flex flex-col overflow-hidden shadow-2xl relative transform transition-transform border border-apple-border/30"
+      >
+        <div class="px-6 py-4 border-b border-gray-100 bg-white flex items-center justify-between gap-3">
+          <div class="min-w-0">
+            <h3 class="text-lg font-bold text-apple-text truncate">
+              Roster Kelas: <span id="roster-modal-kelas-nama" class="text-purple-600">-</span>
+            </h3>
+            <p id="roster-count-badge" class="text-xs text-apple-textMuted mt-0.5">0 murid disimpan</p>
+          </div>
+          <button
+            type="button"
+            id="btn-tutup-modal-roster-x"
+            class="w-8 h-8 rounded-full bg-gray-100 text-gray-500 hover:bg-gray-200 flex items-center justify-center shrink-0 transition-all"
+            title="Tutup"
+          >
+            <svg class="w-4 h-4" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M6 18L18 6M6 6l12 12"></path>
+            </svg>
+          </button>
+        </div>
+
+        <div class="p-5 bg-apple-bg flex-1 overflow-y-auto flex flex-col gap-3.5">
+          <!-- Pilihan 1: Muat Naik Gambar (Google AI Vision) -->
+          <div class="bg-white border border-purple-200/80 rounded-2xl p-3.5 flex flex-col gap-2">
+            <div class="flex items-center justify-between gap-2">
+              <div>
+                <div class="text-xs font-bold text-apple-text">Muat Naik Gambar Senarai Nama</div>
+                <p class="text-[11px] text-gray-500 mt-0.5">Guna Google AI Vision untuk transkripsi foto / tangkap layar APDM.</p>
+              </div>
+            </div>
+            <input
+              type="file"
+              id="input-roster-image"
+              accept="image/*"
+              class="hidden"
+            />
+            <button
+              type="button"
+              id="btn-upload-roster-image"
+              class="w-full py-2.5 px-4 rounded-xl bg-purple-50 hover:bg-purple-100 text-purple-700 border border-purple-200 text-xs font-bold transition-all active:scale-[0.98] flex items-center justify-center gap-2 cursor-pointer"
+            >
+              <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"></path>
+              </svg>
+              <span>Pilih / Ambil Gambar Senarai Nama (AI Vision)</span>
+            </button>
+            <div id="roster-vision-status" class="hidden text-[11px] font-medium px-2.5 py-1.5 rounded-lg"></div>
+          </div>
+
+          <!-- Pilihan 2: Tampal Teks (100% Lokal, Tanpa AI) -->
+          <div class="bg-white border border-gray-200 rounded-2xl p-3.5 flex flex-col gap-2">
+            <div class="flex items-center justify-between gap-2">
+              <label for="input-roster-kelas" class="text-xs font-bold text-apple-text">
+                Tampal / Sunting Teks Senarai Nama
+              </label>
+              <span class="text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 px-2 py-0.5 rounded-full">
+                Tanpa AI (Lokal)
+              </span>
+            </div>
+            <p class="text-[11px] text-gray-500 leading-snug">
+              Tampal terus dari APDM, Excel atau WhatsApp (1 nama setiap baris). Teks diproses terus tanpa AI Vision.
+            </p>
+            <textarea
+              id="input-roster-kelas"
+              rows="9"
+              placeholder="Contoh:&#10;1. AHMADEN NIYAD BIN AHMAD&#10;2. NUR AUNI INSYIRAH BINTI AZRI&#10;3. MUHAMMAD HAZIQ IKHWAN"
+              class="w-full p-3 text-xs rounded-xl border border-gray-300 focus:ring-2 focus:ring-apple-blue outline-none font-mono bg-gray-50 resize-y"
+            ></textarea>
+            <div class="flex items-center justify-between gap-2">
+              <span id="roster-save-status" class="text-[11px] text-emerald-600 font-medium"></span>
+              <button
+                type="button"
+                id="btn-kosongkan-roster"
+                class="text-[11px] font-semibold text-red-500 hover:underline"
+              >
+                Kosongkan Senarai
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="p-4 grid grid-cols-2 gap-3 bg-white border-t border-gray-100">
+          <button
+            type="button"
+            id="btn-batal-roster"
+            class="bg-gray-100 text-gray-600 py-3 rounded-[14px] font-medium hover:bg-gray-200 transition-all active:scale-[0.98]"
+          >
+            Tutup
+          </button>
+          <button
+            type="button"
+            id="btn-simpan-roster"
+            class="bg-emerald-600 text-white py-3 rounded-[14px] font-medium hover:bg-emerald-700 transition-all active:scale-[0.98]"
+          >
+            Simpan Roster
           </button>
         </div>
       </div>
