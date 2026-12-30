@@ -65,3 +65,14 @@ description: chronological action log per session, consolidated weekly
   - `tangkapDanTanda` & `analisisImej`: tangkapan resolusi natif `<video>` (sehingga 1920×1080), paparan `canvas-debug` kertas diluruskan + bulatan terkunci, keratan nama dari helaian lurus untuk OCR tulisan tangan `verifikasiAI`, dan keutamaan markah OMR SVM tempatan apabila `>=4` marker dikunci tanpa silau.
   - Pembetulan ralat sintaks baris pendua sedia ada dalam `eksportExcel()` dan `eksportPDF()`.
 - **Verifikasi:** `npm run build` berjaya (1.90s), 0 ralat TypeScript dalam `src/`, dan 430/430 (100.00%) ketepatan merentas 14 senario tekanan (Susun Atur 10/20/30/40, senget, bengkok, bayang, kabur, hingar, JPEG 70, padaman, tanda berganda, kosong).
+- **Penyebaran:** Commit `faf7050`, push ke `origin/main`.
+
+
+## [2026-12-30] OCR Tulisan Tangan Lokal (PP-OCRv5 ONNX) + Roster Kelas & Pembuangan AI Transkripsi Nama
+- **Sandaran Mandatori:** `/Users/halimroslan/NEW CIDS SUITES PRO/CikguScan_Pre_LocalOCR_Roster_Backup_20261230`.
+- **Perubahan Utama:**
+  1. Membuang fungsi `verifikasiAI()` (Gemini Vision OCR/verifikasi imbasan) sepenuhnya daripada `src/main.ts` sambil mengekalkan widget AI Chat terapung & carta SVG.
+  2. Memasang `onnxruntime-web` dan membundel model CTC `en_PP-OCRv5_mobile_rec` (`public/ocr/en_ppocr_v5_rec.onnx` 7.5 MB + `en_ppocr_v5_dict.txt`) serta runtime SIMD WASM (`public/ort/`) dengan polisi cache offline PWA `CacheFirst` (`cikguscan-local-ocr-v1`) dalam `vite.config.ts`.
+  3. Membina `src/omr/namePreprocess.ts` (pembuangan bingkai kotak & lencana kiri berasaskan komponen bersambung + normalisasi latar & penajaman pensel pudar), `src/omr/rosterMatcher.ts` (pengurus roster APDM/Excel + padanan fuzzy nama Melayu bertoleransi OCR), `src/omr/ocrWorker.ts`, dan `src/omr/localNameOcr.ts`.
+  4. Menambah panel **Roster Nama Murid** dalam `#modal-kelas` (`index.html`) dan suntingan nama 1-ketik + cip cadangan Top-3 + autocomplete + butang **Baca Semula OCR Lokal** dalam `#modal-rekod`, serta membetulkan `nameCropRect` dalam `src/omr/omrScanner.ts` dan menukar penapis CSS kad individu kepada `contrast(118%)`.
+- **Verifikasi:** `npm run build` lulus (2.37s), 0 ralat TS dalam `src/`, 6/6 (100%) nama boleh baca pada tangkap layar sebenar 5 Farabi (tolakan selamat pada baris pudar luntur), dan 430/430 (100.00%) regresi OMR.

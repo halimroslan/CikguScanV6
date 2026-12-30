@@ -67,7 +67,7 @@ if (btnInstallPwa) {
   });
 }
 
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI } from "@google/genai";
 import {
   buildCanonicalTemplate,
   CikguScanGeo,
@@ -76,6 +76,16 @@ import {
   resetLiveScannerState,
   scanSheetFromRgba,
 } from "./omr/omrScanner";
+import {
+  recognizeStudentNameFromCanvas,
+  recognizeStudentNameFromDataUrl,
+  warmupLocalOcr,
+} from "./omr/localNameOcr";
+import {
+  loadClassRoster,
+  parseRosterText,
+  saveClassRoster,
+} from "./omr/rosterMatcher";
 
 declare global {
   interface Window {
@@ -1109,6 +1119,58 @@ document
     }
   });
 
+function muatRosterKeModal(kelas: string) {
+  const badge = document.getElementById("roster-count-badge");
+  const textarea = document.getElementById("input-roster-kelas") as HTMLTextAreaElement | null;
+  const statusEl = document.getElementById("roster-save-status");
+  const roster = loadClassRoster(window.currentUser || "local", kelas || "Kelas Umum");
+  if (badge) {
+    badge.innerText =
+      roster.length > 0
+        ? `${roster.length} murid disimpan (${kelas || "Kelas Umum"})`
+        : `0 murid disimpan (${kelas || "Kelas Umum"})`;
+  }
+  if (textarea) {
+    textarea.value = roster.join("\n");
+  }
+  if (statusEl) statusEl.innerText = "";
+}
+
+function simpanRosterDariModal(kelas: string): string[] {
+  const textarea = document.getElementById("input-roster-kelas") as HTMLTextAreaElement | null;
+  if (!textarea) return [];
+  const parsed = parseRosterText(textarea.value);
+  const saved = saveClassRoster(window.currentUser || "local", kelas || "Kelas Umum", parsed);
+  const badge = document.getElementById("roster-count-badge");
+  const statusEl = document.getElementById("roster-save-status");
+  if (badge) {
+    badge.innerText = `${saved.length} murid disimpan (${kelas || "Kelas Umum"})`;
+  }
+  textarea.value = saved.join("\n");
+  if (statusEl) {
+    statusEl.innerText = saved.length > 0 ? `Disimpan (${saved.length} murid)` : "Roster dikosongkan";
+  }
+  return saved;
+}
+
+document.getElementById("btn-toggle-roster")?.addEventListener("click", () => {
+  const panel = document.getElementById("panel-roster-kelas");
+  const btn = document.getElementById("btn-toggle-roster");
+  if (!panel || !btn) return;
+  const isHidden = panel.classList.toggle("hidden");
+  btn.innerText = isHidden ? "Urus Roster" : "Tutup Roster";
+});
+
+document.getElementById("btn-simpan-roster")?.addEventListener("click", () => {
+  const kelasInput = document.getElementById("input-nama-kelas") as HTMLSelectElement | null;
+  simpanRosterDariModal(kelasInput?.value || window.kelasSemasa || "Kelas Umum");
+});
+
+document.getElementById("input-nama-kelas")?.addEventListener("change", (e) => {
+  const val = (e.target as HTMLSelectElement).value;
+  muatRosterKeModal(val);
+});
+
 function bukaModalKelas() {
   let modalSelect = document.getElementById("modal-select-pentaksiran") as HTMLSelectElement;
   if (modalSelect) {
@@ -1124,6 +1186,7 @@ function bukaModalKelas() {
   let input = document.getElementById("input-nama-kelas") as HTMLSelectElement;
   muatSenaraiKelasLokal();
   input.value = window.kelasSemasa || "Kelas Umum";
+  muatRosterKeModal(input.value);
   document.getElementById("modal-kelas")!.classList.remove("hidden");
   document.getElementById("modal-kelas")!.classList.add("flex");
   setTimeout(() => input.focus(), 100);
@@ -1172,6 +1235,12 @@ function simpanKelas() {
     document.getElementById("input-nama-kelas") as HTMLSelectElement
   ).value.trim();
   if (val !== "") {
+    // Auto-save roster panel if teacher edited names before pressing Simpan
+    const panelRoster = document.getElementById("panel-roster-kelas");
+    if (panelRoster && !panelRoster.classList.contains("hidden")) {
+      simpanRosterDariModal(val);
+    }
+
     window.kelasSemasa = val;
     window.telahSahkanImbasan = true;
 
@@ -1233,12 +1302,58 @@ document
     })
     .join("");
 
-  let aiVerifiedHtml = "";
+  let aiVerifiedHtml = rekod.namaDariRoster
+    ? `<div class="text-[10px] bg-emerald-50 text-emerald-700 border border-emerald-200 px-2.5 py-0.5 rounded-full absolute top-3 right-3 font-semibold">Padanan Roster</div>`
+    : `<div class="text-[10px] bg-blue-50 text-blue-700 border border-blue-200 px-2.5 py-0.5 rounded-full absolute top-3 right-3 font-semibold">OMR SVM + OCR Lokal</div>`;
+
+  const classRoster = loadClassRoster(window.currentUser || "local", rekod.kelas || window.kelasSemasa || "Kelas Umum");
+  const candidateChips: { name: string; score: number }[] = Array.isArray(rekod.namaCalonCadangan)
+    ? rekod.namaCalonCadangan.slice(0, 3)
+    : [];
+
+  const chipsHtml =
+    candidateChips.length > 0
+      ? `<div class="flex flex-wrap justify-center gap-1.5 mt-2">
+          ${candidateChips
+            .map(
+              (c) =>
+                `<button type="button" data-pick-name="${c.name.replace(/"/g, "&quot;")}" class="btn-pick-roster-chip text-[11px] font-medium px-2.5 py-1 rounded-full border ${
+                  rekod.namaDiramal === c.name
+                    ? "bg-emerald-600 text-white border-emerald-600"
+                    : "bg-gray-50 text-gray-700 border-gray-200 hover:bg-blue-50 hover:border-blue-300"
+                } transition-all active:scale-95">${c.name}</button>`,
+            )
+            .join("")}
+        </div>`
+      : "";
+
+  const datalistHtml =
+    classRoster.length > 0
+      ? `<datalist id="modal-roster-datalist">${classRoster
+          .map((n) => `<option value="${n.replace(/"/g, "&quot;")}"></option>`)
+          .join("")}</datalist>`
+      : "";
 
   let keratanNamaHtml = rekod.imejNama
-    ? `<div class="mt-4 mb-2 flex flex-col items-center justify-center gap-1">
-             <img src="${rekod.imejNama}" class="h-12 sm:h-14 object-contain" />
-             ${rekod.namaDiramal ? `<div class="text-xs font-semibold text-blue-600 bg-blue-50 px-3 py-1 rounded-full w-max mt-1 max-w-[90%] truncate shadow-sm border border-blue-100">${rekod.namaDiramal}</div>` : ""}
+    ? `<div class="mt-6 mb-2 flex flex-col items-center justify-center gap-1.5">
+             <img src="${rekod.imejNama}" class="h-12 sm:h-14 object-contain rounded-lg border border-gray-100 bg-white px-2" />
+             <div class="w-full max-w-[360px] flex items-center gap-1.5 mt-1">
+               <input
+                 id="input-edit-nama-rekod"
+                 type="text"
+                 ${classRoster.length > 0 ? 'list="modal-roster-datalist"' : ""}
+                 value="${(rekod.namaDiramal || "").replace(/"/g, "&quot;")}"
+                 placeholder="Taip / pilih nama murid..."
+                 class="flex-1 text-xs font-semibold text-apple-text bg-gray-50 border border-gray-200 rounded-xl px-3 py-2 focus:ring-2 focus:ring-apple-blue outline-none"
+               />
+               <button id="btn-simpan-nama-rekod" type="button" class="text-xs font-semibold bg-apple-blue text-white px-3 py-2 rounded-xl hover:bg-apple-blueHover active:scale-95 shrink-0">Simpan</button>
+             </div>
+             ${datalistHtml}
+             ${chipsHtml}
+             <div class="flex items-center gap-2 mt-1">
+               ${rekod.namaOcrMentah ? `<span class="text-[10px] text-gray-400">OCR mentah: "${rekod.namaOcrMentah}"</span>` : ""}
+               <button id="btn-baca-semula-ocr" type="button" class="text-[11px] font-semibold text-apple-blue hover:underline">Baca Semula OCR Lokal</button>
+             </div>
            </div>`
     : "";
 
@@ -1279,6 +1394,63 @@ document
 
   document.getElementById("btn-modal-imbas")!.onclick = () =>
     window.mulaImbasSemulaRekod(id);
+
+  // Wire 1-tap name save, roster suggestion chips & local OCR re-scan inside modal
+  const applyEditedName = (newName: string, fromRoster: boolean) => {
+    const trimmed = newName.trim();
+    rekod.namaDiramal = trimmed || undefined;
+    rekod.namaDariRoster = fromRoster;
+    simpanRekodLokal();
+    syncRekodKeCloud(rekod).catch((e) => console.error(e));
+    paparAnalisisUI();
+    if (window.idRekodSemasa === rekod.id) {
+      paparKeputusan(rekod.markah, rekod.butiran, false);
+    }
+    (window as any).bukaModalRekod(id, true);
+  };
+
+  document.getElementById("btn-simpan-nama-rekod")?.addEventListener("click", () => {
+    const inp = document.getElementById("input-edit-nama-rekod") as HTMLInputElement | null;
+    if (!inp) return;
+    const val = inp.value.trim();
+    const isInRoster = classRoster.some((r) => r.toUpperCase() === val.toUpperCase());
+    applyEditedName(val, isInRoster);
+  });
+
+  document.querySelectorAll(".btn-pick-roster-chip").forEach((el) => {
+    el.addEventListener("click", () => {
+      const picked = el.getAttribute("data-pick-name") || "";
+      if (picked) applyEditedName(picked, true);
+    });
+  });
+
+  document.getElementById("btn-baca-semula-ocr")?.addEventListener("click", async () => {
+    const btnOcr = document.getElementById("btn-baca-semula-ocr") as HTMLButtonElement | null;
+    if (!rekod.imejNama || !btnOcr) return;
+    btnOcr.disabled = true;
+    btnOcr.innerText = "Membaca OCR Lokal...";
+    const res = await recognizeStudentNameFromDataUrl(
+      rekod.imejNama,
+      rekod.kelas || window.kelasSemasa || "Kelas Umum",
+      window.currentUser || "local",
+    );
+    if (res && res.finalName) {
+      rekod.namaDiramal = res.finalName;
+      rekod.namaOcrMentah = res.rawOcr;
+      rekod.namaDariRoster = res.matchedFromRoster;
+      rekod.namaCalonCadangan = res.candidates;
+      simpanRekodLokal();
+      syncRekodKeCloud(rekod).catch((e) => console.error(e));
+      paparAnalisisUI();
+      if (window.idRekodSemasa === rekod.id) {
+        paparKeputusan(rekod.markah, rekod.butiran, false);
+      }
+      (window as any).bukaModalRekod(id, true);
+    } else {
+      btnOcr.disabled = false;
+      btnOcr.innerText = "Tiada teks dikesan — Cuba lagi";
+    }
+  });
 
   let modal = document.getElementById("modal-rekod")!;
   modal.classList.remove("hidden");
@@ -1878,6 +2050,8 @@ async function mulakanKamera(skipConfirm: boolean = false) {
   resetLiveScannerState();
   latestLiveDetection = null;
   latestVideoTransform = null;
+  // Pre-warm local PP-OCRv5 ONNX model in Web Worker while teacher aligns the camera
+  warmupLocalOcr();
 
   if ((window as any).streamKamera) {
     video.play().catch((e) => console.log(e));
@@ -2234,180 +2408,6 @@ document
   .getElementById("btn-tangkap-dan-tanda")!
   .addEventListener("click", () => tangkapDanTanda(false));
 
-async function verifikasiAI(
-  imejBase64: string,
-  imejNamaBase64: string | null,
-  butiranAsal: any[],
-): Promise<{
-  markah: number;
-  butiran: any[];
-  ralat?: boolean;
-  nama?: string;
-} | null> {
-  const apiKey = getDaftarApiKey();
-  if (!apiKey) return null;
-
-  try {
-    const ai = new GoogleGenAI({ apiKey });
-
-    let skemaPrompt = "";
-    for (let i = 0; i < window.JUMLAH_SOALAN; i++) {
-      skemaPrompt += `Soalan ${i + 1}: ${window.skemaJawapan[i] || "Tiada"}\n`;
-    }
-
-    const prompt = `Anda adalah sistem pengesahan jawapan OMR (Optical Mark Recognition) bernama CikguScan.
-Sistem tempatan telah menganalisis imej OMR ini dan mendapati jawapan berikut (sebagai panduan awal sahaja):
-${butiranAsal.map((b: any, i: number) => `S${i + 1}: Jawapan yang dipilih ${b.jawapanPelajar === "KOSONG" ? "KOSONG" : b.jawapanPelajar}`).join("\n")}
-
-Sila semak semula gambar helaian OMR pelajar ini (serta keratan nama sekiranya ada) dan berikan ketepatan muktamad.
-Terdapat ${window.JUMLAH_SOALAN} soalan semuanya. Kertas ini mungkin mempunyai kecacatan (tersenget dsb). Jika pelajar bulatkan lebih dari satu pilihan, set statusnya sebagai BATAL. Jika tiada jawapan dibulatkan, status KOSONG. Siri markah asal daripada sistem tempatan adalah agak tepat. Anda hanya perlu membuat pembetulan logik jika ada kesilapan silau dan sebagainya.
-
-**PENTING - SEMAKAN BULATAN (OMR):**
-- Tolong sahkan secara teliti setiap bulatan sekiranya sistem tempatan terlepas pandang.
-- Sila ambil kira bulatan yang DILOREK SECARA TIDAK SEMPURNA (sebagai contoh, hanya lorekan kasar, sebahagian dakwat/terconteng, atau bulatan yang tidak dihitamkan sepenuhnya). Selagi ada tanda niat untuk memilih di dalam bulatan tersebut, anggap ia sebagai jawapan yang dipilih.
-- Jangan terlepas pandang lorekan atau tanda kecil di dalam bulatan.
-
-**MANDATORI OCR TULISAN TANGAN (NAMA PELAJAR SAHAJA):**
-Sekiranya imej keratan nama disertakan, anda MESTI BACA DAN TEKA SEBAIK MUNGKIN HANYA NAMA PELAJAR SAHAJA daripada tulisan tangan tersebut.
-PENTING: JANGAN SERTAKAN nama kelas, darjah, nombor kad pengenalan, nombor matrik, atau sebarang maklumat lain. Tulis NAMA PELAJAR SAHAJA ke dalam \`nama_pelajar\`. Jika tiada tulisan nama langsung, barulah tinggalkan kosong.
-
-Skema Jawapan Sebenar:
-${skemaPrompt}
-
-PENTING:
-- Sila bandingkan bulatan pada kertas OMR dengan Skema Jawapan Sebenar.
-- 'jawapan_pelajar' mesti diisi dengan huruf A, B, C, atau D. Jika kosong tulis KOSONG, jika batal tulis BATAL.
-- 'status' mesti BETUL, SALAH, BATAL atau KOSONG.`;
-
-    const base64Data = imejBase64.split(",")[1];
-    const mimeType = imejBase64.split(";")[0].split(":")[1];
-
-    let contentsConfig: any = [
-      {
-        inlineData: {
-          data: base64Data,
-          mimeType: mimeType,
-        },
-      },
-    ];
-
-    if (imejNamaBase64) {
-      contentsConfig.push({
-        inlineData: {
-          data: imejNamaBase64.split(",")[1],
-          mimeType: imejNamaBase64.split(";")[0].split(":")[1],
-        },
-      });
-    }
-
-    contentsConfig.push(prompt);
-
-    const response = await generateContentPintar(apiKey, {
-      contents: contentsConfig,
-      config: {
-        responseMimeType: "application/json",
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            butiran_jawapan: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  soalan: { type: Type.INTEGER },
-                  jawapan_pelajar: {
-                    type: Type.STRING,
-                    description: "Hanya huruf A, B, C, D, atau KOSONG, BATAL",
-                  },
-                  status: {
-                    type: Type.STRING,
-                    description: "Hanya BETUL, SALAH, KOSONG, atau BATAL",
-                  },
-                },
-              },
-            },
-            ralat_imbasan_dikesan: {
-              type: Type.BOOLEAN,
-              description:
-                "Set kepada true jika anda mendapati sistem tempatan salah mengesan banyak jawapan akibat masalah penjajaran imbasan, terlalu gelap, tersenget atau tidak dapat dibaca di sebahagian ruang bulatan",
-            },
-            nama_pelajar: {
-              type: Type.STRING,
-              description:
-                "HANYA NAMA PELAJAR SAHAJA yang dibaca daripada bahagian atas kertas (JANGAN SERTAKAN KELAS, DARJAH, ATAU KAD PENGENALAN). Biarkan kosong sekiranya tidak dijumpai.",
-            },
-          },
-        },
-      },
-    });
-
-    if (response.text) {
-      let cleanText = response.text;
-      if (cleanText.includes("```json")) {
-        cleanText = cleanText.split("```json")[1].split("```")[0].trim();
-      } else if (cleanText.includes("```")) {
-        cleanText = cleanText.split("```")[1].split("```")[0].trim();
-      }
-      const json = JSON.parse(cleanText);
-      console.log("AI Verification Output:", json);
-      let butiranBaru = [];
-      let markah = 0;
-      let diffCount = 0;
-      for (let i = 0; i < window.JUMLAH_SOALAN; i++) {
-        let d = json.butiran_jawapan.find((x: any) => x.soalan === i + 1);
-        let studentAns: any = "KOSONG";
-        let sts = 2; // salah
-        let isBetul = false;
-
-        if (d && d.status !== "KOSONG") {
-          if (d.jawapan_pelajar === "A") studentAns = "A";
-          if (d.jawapan_pelajar === "B") studentAns = "B";
-          if (d.jawapan_pelajar === "C") studentAns = "C";
-          if (d.jawapan_pelajar === "D") studentAns = "D";
-
-          if (d.status === "BETUL") {
-            markah++;
-            isBetul = true;
-          }
-          if (d.status === "BATAL") studentAns = "BATAL";
-        } else {
-          studentAns = "KOSONG";
-        }
-
-        let originalAns = butiranAsal[i].jawapanPelajar;
-        if (
-          studentAns !== originalAns &&
-          originalAns !== "BATAL" &&
-          originalAns !== "KOSONG"
-        ) {
-          diffCount++;
-        }
-
-        butiranBaru.push({
-          soalan: i + 1,
-          jawapanPelajar: studentAns,
-          jawapanSebenar: window.skemaJawapan[i],
-          betul: isBetul,
-        });
-      }
-      let isRalat = json.ralat_imbasan_dikesan || diffCount >= 3;
-      return {
-        markah,
-        butiran: butiranBaru,
-        ralat: isRalat,
-        nama: json.nama_pelajar,
-      };
-    }
-    return null;
-  } catch (e) {
-    console.error(
-      "AI Error object:",
-      JSON.stringify(e, Object.getOwnPropertyNames(e), 2),
-    );
-    return null;
-  }
-}
-
 function analisisImej(sumberCanvas: HTMLCanvasElement, customGeo?: CikguScanGeo) {
   const ctx = sumberCanvas.getContext("2d", { willReadFrequently: true })!;
   const cw = sumberCanvas.width;
@@ -2535,19 +2535,6 @@ function analisisImej(sumberCanvas: HTMLCanvasElement, customGeo?: CikguScanGeo)
     .drawImage(canvasDebug, 0, 0, targetThumbW, targetThumbH);
   const imejPenuhDataUrl = canvasKecil.toDataURL("image/jpeg", 0.65);
 
-  const canvasAI = document.createElement("canvas");
-  canvasAI.width = targetThumbW;
-  canvasAI.height = targetThumbH;
-  canvasAI
-    .getContext("2d")!
-    .drawImage(warpedCanvas, 0, 0, targetThumbW, targetThumbH);
-  const imejPenuhDataUrlUnmarked = canvasAI.toDataURL("image/jpeg", 0.65);
-
-  // Authoritative local SVM grading whenever >=4 fiducials locked cleanly without glare;
-  // AI still runs in background to read student handwritten name (namaDiramal).
-  const isLocalOmrAuthoritative =
-    scanRes.fiducialsFound >= 4 && scanRes.glareQuestionCount === 0;
-
   let peratus = (markah / window.JUMLAH_SOALAN) * 100;
   let proBulan = 0;
   let isPro = window.isPro || false;
@@ -2579,8 +2566,13 @@ function analisisImej(sumberCanvas: HTMLCanvasElement, customGeo?: CikguScanGeo)
     finalMarkah: number,
     finalButiran: any[],
     isTukarTab: boolean = true,
-    isAiVerified: boolean | "pending" | "failed" | "error" = false,
+    isAiVerified: boolean | "pending" | "failed" | "error" = true,
     namaDiramal: string | null = null,
+    ocrMeta?: {
+      rawOcr?: string;
+      matchedFromRoster?: boolean;
+      candidates?: { name: string; score: number }[];
+    },
   ) => {
     let finalPeratus = (finalMarkah / window.JUMLAH_SOALAN) * 100;
     if (isPro || proBulan > 0 || isTrialActive) {
@@ -2612,6 +2604,13 @@ function analisisImej(sumberCanvas: HTMLCanvasElement, customGeo?: CikguScanGeo)
       if (namaDiramal) {
         rekodBaharu.namaDiramal = namaDiramal;
       }
+      if (ocrMeta) {
+        if (ocrMeta.rawOcr) rekodBaharu.namaOcrMentah = ocrMeta.rawOcr;
+        rekodBaharu.namaDariRoster = !!ocrMeta.matchedFromRoster;
+        if (ocrMeta.candidates && ocrMeta.candidates.length > 0) {
+          rekodBaharu.namaCalonCadangan = ocrMeta.candidates;
+        }
+      }
 
       window.idRekodSemasa = rekodBaharu.id;
 
@@ -2637,90 +2636,76 @@ function analisisImej(sumberCanvas: HTMLCanvasElement, customGeo?: CikguScanGeo)
     paparKeputusan(finalMarkah, finalButiran, isTukarTab);
   };
 
-  if (true) {
-    let ind = document.getElementById("scan-indicator");
-    if (ind) {
-      ind.innerText = "Disimpan & AI sdg mengesahkan...";
-      ind.classList.replace("bg-black/40", "bg-blue-500/80");
-    }
+  // Save authoritative local SVM OMR score immediately — 100% offline, zero AI API calls!
+  let ind = document.getElementById("scan-indicator");
+  if (ind) {
+    ind.innerText = "Disimpan! Membaca nama (OCR Lokal)...";
+    ind.classList.replace("bg-black/40", "bg-blue-500/80");
+  }
 
-    let pendingId = Date.now().toString();
-    if (window.idUntukGanti) pendingId = window.idUntukGanti;
-    window.idUntukGanti = pendingId;
+  let pendingId = Date.now().toString();
+  if (window.idUntukGanti) pendingId = window.idUntukGanti;
+  window.idUntukGanti = pendingId;
 
-    finaliseRekod(markah, butiran, true, "pending");
-    window.idUntukGanti = null;
+  finaliseRekod(markah, butiran, true, true);
+  window.idUntukGanti = null;
 
-    let aiIndicator = document.getElementById("ai-verifying-indicator");
-    if (aiIndicator) {
-      aiIndicator.classList.remove("hidden");
-    }
+  // Run 100% free, local offline PP-OCRv5 ONNX handwriting OCR + Class Roster Fuzzy Matcher in Web Worker
+  const ocrIndicator = document.getElementById("ai-verifying-indicator");
+  const ocrStatusText = document.getElementById("ocr-status-text");
+  if (ocrIndicator) ocrIndicator.classList.remove("hidden");
+  if (ocrStatusText) ocrStatusText.innerText = "Membaca nama tulisan tangan (OCR Lokal)...";
 
-    verifikasiAI(imejPenuhDataUrlUnmarked, imejNamaDataUrl, butiran)
-      .then((res) => {
-        if (aiIndicator) aiIndicator.classList.add("hidden");
+  // Collect already-scanned names in this class/assessment for subtle duplicate tie-breaking
+  const alreadyScannedNames = new Set<string>(
+    (window.senaraiRekodKelas || [])
+      .filter(
+        (r: any) =>
+          r.id !== pendingId &&
+          (r.pentaksiranId || "umum") === (window.currentPentaksiranId || "umum") &&
+          (r.kelas || "Kelas Umum") === window.kelasSemasa &&
+          r.namaDiramal,
+      )
+      .map((r: any) => String(r.namaDiramal).toUpperCase()),
+  );
 
-        if (res) {
-          // Preserve our 100%-accurate local SVM OMR answers when fiducials locked cleanly without glare;
-          // apply Gemini's handwritten student name OCR (namaDiramal) and only accept AI answer overrides
-          // on unlocked manual snaps or glare-flagged sheets.
-          const finalMarkahToSave = isLocalOmrAuthoritative ? markah : res.markah;
-          const finalButiranToSave = isLocalOmrAuthoritative ? butiran : res.butiran;
-          const finalVerifyState: boolean | "error" = isLocalOmrAuthoritative
-            ? true
-            : res.ralat
-              ? "error"
-              : true;
+  recognizeStudentNameFromCanvas(
+    canvasNama,
+    window.kelasSemasa,
+    window.currentUser || "local",
+    alreadyScannedNames,
+    (ev) => {
+      if (!ocrStatusText) return;
+      if (ev.status === "downloading" && ev.progress !== null) {
+        ocrStatusText.innerText = `Memuat turun model OCR lokal (${ev.progress}%)...`;
+      } else if (ev.status === "init") {
+        ocrStatusText.innerText = "Memulakan enjin OCR lokal...";
+      } else if (ev.status === "ready") {
+        ocrStatusText.innerText = "Membaca nama tulisan tangan (OCR Lokal)...";
+      }
+    },
+  )
+    .then((ocrRes) => {
+      if (ocrIndicator) ocrIndicator.classList.add("hidden");
 
-          window.idUntukGanti = pendingId;
-          finaliseRekod(
-            finalMarkahToSave,
-            finalButiranToSave,
-            false,
-            finalVerifyState,
-            res.nama,
-          );
-          window.idUntukGanti = null;
-          paparAnalisisUI(); // Update senarai di background
-
-          // Kemaskini paparan jika pengguna masih melihat keputusan ini
-          if (window.idRekodSemasa === pendingId) {
-            paparKeputusan(finalMarkahToSave, finalButiranToSave, false);
-          }
-
-          // Kemaskini paparan butiran individu jika modal terbuka
-          let modal = document.getElementById("modal-rekod");
-          if (
-            modal &&
-            !modal.classList.contains("hidden") &&
-            (window as any).modalRekodSemasaId === pendingId
-          ) {
-            (window as any).bukaModalRekod(pendingId, true);
-          }
-        } else {
-          console.warn("AI OCR tidak tersedia: CikguScan mengekalkan keputusan OMR SVM tempatan.");
-          window.idUntukGanti = pendingId;
-          finaliseRekod(markah, butiran, false, isLocalOmrAuthoritative ? true : "failed");
-          window.idUntukGanti = null;
-          paparAnalisisUI();
-          let modal = document.getElementById("modal-rekod");
-          if (
-            modal &&
-            !modal.classList.contains("hidden") &&
-            (window as any).modalRekodSemasaId === pendingId
-          ) {
-            (window as any).bukaModalRekod(pendingId, true);
-          }
-        }
-      })
-      .catch((err) => {
-        if (aiIndicator) aiIndicator.classList.add("hidden");
-        console.error("AI Ralat", err);
+      if (ocrRes && (ocrRes.finalName || ocrRes.candidates.length > 0)) {
+        console.log(
+          `[CikguScan Local OCR] raw="${ocrRes.rawOcr}" -> final="${ocrRes.finalName}" (roster=${ocrRes.matchedFromRoster}, score=${ocrRes.score.toFixed(2)}, ${ocrRes.durationMs.toFixed(0)}ms)`,
+        );
         window.idUntukGanti = pendingId;
-        finaliseRekod(markah, butiran, false, "failed");
+        finaliseRekod(markah, butiran, false, true, ocrRes.finalName || null, {
+          rawOcr: ocrRes.rawOcr,
+          matchedFromRoster: ocrRes.matchedFromRoster,
+          candidates: ocrRes.candidates,
+        });
         window.idUntukGanti = null;
         paparAnalisisUI();
-        let modal = document.getElementById("modal-rekod");
+
+        if (window.idRekodSemasa === pendingId) {
+          paparKeputusan(markah, butiran, false);
+        }
+
+        const modal = document.getElementById("modal-rekod");
         if (
           modal &&
           !modal.classList.contains("hidden") &&
@@ -2728,11 +2713,12 @@ function analisisImej(sumberCanvas: HTMLCanvasElement, customGeo?: CikguScanGeo)
         ) {
           (window as any).bukaModalRekod(pendingId, true);
         }
-      });
-  } else {
-    finaliseRekod(markah, butiran, true);
-    window.idUntukGanti = null;
-  }
+      }
+    })
+    .catch((err) => {
+      if (ocrIndicator) ocrIndicator.classList.add("hidden");
+      console.warn("OCR lokal tidak berjaya:", err);
+    });
 }
 
 function paparKeputusan(
@@ -2782,6 +2768,9 @@ function paparKeputusan(
     }
     if (rekodSemasa.namaDiramal) {
       labelNama.innerText = rekodSemasa.namaDiramal;
+      labelNama.className = rekodSemasa.namaDariRoster
+        ? "text-sm font-semibold text-emerald-700 bg-emerald-50 px-3 py-1 rounded-full mt-2 mx-auto text-center border border-emerald-200 max-w-[90%] truncate"
+        : "text-sm font-semibold text-blue-600 bg-blue-50 px-3 py-1 rounded-full mt-2 mx-auto text-center border border-blue-100 max-w-[90%] truncate";
       labelNama.classList.remove("hidden");
     } else {
       labelNama.classList.add("hidden");
@@ -3054,8 +3043,8 @@ function paparAnalisisUI() {
                 <div class="flex items-center justify-between">
                     <div onclick="window.bukaModalRekod('${rekod.id}')" class="flex-1 flex items-center cursor-pointer active:scale-[0.98] mr-2 overflow-hidden">
                         <div class="w-[68%] h-[60px] bg-white rounded-[8px] overflow-hidden flex flex-col items-center justify-center border border-gray-200 shrink-0 px-1 py-1 relative">
-                            ${rekod.imejNama ? `<img src="${rekod.imejNama}" class="w-full ${rekod.namaDiramal ? "h-[70%]" : "h-full"} object-contain object-left scale-[1.10] origin-left" style="filter: grayscale(100%) contrast(180%) brightness(110%);" />` : '<span class="text-[10px] text-gray-400 font-medium my-auto">Tiada Imej</span>'}
-                            ${rekod.namaDiramal ? `<div class="w-full text-center text-[9px] font-bold text-blue-700 bg-blue-50/80 truncate px-1 border-t border-blue-100">${rekod.namaDiramal}</div>` : ""}
+                            ${rekod.imejNama ? `<img src="${rekod.imejNama}" class="w-full ${rekod.namaDiramal ? "h-[68%]" : "h-full"} object-contain object-center" style="filter: grayscale(100%) contrast(118%);" />` : '<span class="text-[10px] text-gray-400 font-medium my-auto">Tiada Imej</span>'}
+                            ${rekod.namaDiramal ? `<div class="w-full text-center text-[9px] font-bold ${rekod.namaDariRoster ? "text-emerald-700 bg-emerald-50/90 border-emerald-100" : "text-blue-700 bg-blue-50/80 border-blue-100"} truncate px-1 border-t">${rekod.namaDiramal}</div>` : ""}
                         </div>
                         <div class="w-[32%] flex flex-col items-end justify-center pr-2 leading-tight">
                             <div class="text-[11px] sm:text-xs text-apple-textMuted font-semibold tracking-wider">${rekod.markah} / ${rekod.jumlah}</div>
@@ -3385,7 +3374,7 @@ function eksportExcel() {
       "Gred",
       "Tahap Penguasaan",
       "Status Keputusan",
-      "Pengesahan AI",
+      "Kaedah Imbasan",
     ];
 
     const rowsPelajar = sortedRecords.map((r: any, idx: number) => {
@@ -3402,7 +3391,7 @@ function eksportExcel() {
         infoGred.gred,
         infoGred.status,
         p >= 40 ? "LULUS" : "GAGAL",
-        r.isAiVerified ? "Disahkan AI (Gemini)" : "Optik Standard",
+        r.namaDariRoster ? "OMR SVM + Roster" : "OMR SVM + OCR Lokal",
       ];
     });
 

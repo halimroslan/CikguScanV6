@@ -1,0 +1,429 @@
+/**
+ * Handwritten Student Name Box Pre-Processor (100% Client-Side, Pure RGBA)
+ *
+ * Cleans CikguScan name crops for PP-OCRv5 (`height = 48` CTC ONNX model):
+ *   1. Detects & strips straight AND tilted black printed rectangular borders (`border-[2px] border-black`)
+ *      plus any left-edge badge (`By Sir Halim`) via projection + connected-component geometry filtering.
+ *   2. Normalizes uneven lighting/shadows via fast O(W*H) integral-image local background estimation.
+ *   3. Enhances faint 2B pencil strokes with adaptive percentile stretch & gamma (preserving antialiasing).
+ *   4. Tight-crops around ink with minimal vertical margin (`padY = 3px`) so glyphs fill ~42/48 px
+ *      for maximum PP-OCRv5 CTC timestep separation!
+ */
+
+export interface PreprocessedNameImage {
+  rgba: Uint8ClampedArray;
+  width: number;
+  height: number;
+  hasInk: boolean;
+  inkCoverage: number;
+}
+
+/**
+ * Initial rough interior bounds via row/column dark projections (removes obvious straight box edges).
+ */
+function findInnerBoxBounds(
+  gray: Uint8Array,
+  w: number,
+  h: number,
+): { x0: number; y0: number; x1: number; y1: number } {
+  const hist = new Int32Array(256);
+  for (let i = 0; i < gray.length; i++) hist[gray[i]]++;
+  const total = gray.length;
+  let acc = 0;
+  let p10 = 80;
+  let p85 = 230;
+  let got10 = false;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (!got10 && acc >= total * 0.1) {
+      p10 = v;
+      got10 = true;
+    }
+    if (acc >= total * 0.85) {
+      p85 = v;
+      break;
+    }
+  }
+  const borderThresh = Math.min(165, Math.round(p10 + (p85 - p10) * 0.45));
+
+  // Horizontal projection
+  const rowDarkFrac = new Float32Array(h);
+  for (let y = 0; y < h; y++) {
+    let dark = 0;
+    const off = y * w;
+    for (let x = 0; x < w; x++) {
+      if (gray[off + x] < borderThresh) dark++;
+    }
+    rowDarkFrac[y] = dark / w;
+  }
+
+  let y0 = 0;
+  let y1 = h - 1;
+
+  const topSearchEnd = Math.floor(h * 0.42);
+  let topBorderBottom = -1;
+  for (let y = 0; y < topSearchEnd; y++) {
+    if (rowDarkFrac[y] > 0.35) topBorderBottom = y;
+  }
+  if (topBorderBottom >= 0) y0 = Math.min(h - 4, topBorderBottom + 2);
+
+  const botSearchStart = Math.max(y0 + Math.floor(h * 0.25), Math.floor(h * 0.52));
+  let botBorderTop = -1;
+  for (let y = botSearchStart; y < h; y++) {
+    if (rowDarkFrac[y] > 0.35) {
+      botBorderTop = y;
+      break;
+    }
+  }
+  if (botBorderTop > y0 + 6) y1 = Math.max(y0 + 4, botBorderTop - 2);
+
+  // Vertical projection inside [y0..y1]
+  const innerH = Math.max(1, y1 - y0 + 1);
+  const colDarkFrac = new Float32Array(w);
+  for (let x = 0; x < w; x++) {
+    let dark = 0;
+    for (let y = y0; y <= y1; y++) {
+      if (gray[y * w + x] < borderThresh) dark++;
+    }
+    colDarkFrac[x] = dark / innerH;
+  }
+
+  let x0 = 0;
+  let x1 = w - 1;
+
+  const leftSearchEnd = Math.floor(w * 0.32);
+  let leftBorderRight = -1;
+  for (let x = 0; x < leftSearchEnd; x++) {
+    if (colDarkFrac[x] > 0.52) leftBorderRight = x;
+  }
+  if (leftBorderRight >= 0) {
+    let cur = leftBorderRight;
+    while (cur < leftSearchEnd + 4 && cur < w - 8 && colDarkFrac[cur] > 0.32) cur++;
+    x0 = Math.min(w - 8, cur + 2);
+  }
+
+  const rightSearchStart = Math.max(x0 + 10, Math.floor(w * 0.84));
+  let rightBorderLeft = -1;
+  for (let x = rightSearchStart; x < w; x++) {
+    if (colDarkFrac[x] > 0.52) {
+      rightBorderLeft = x;
+      break;
+    }
+  }
+  if (rightBorderLeft > x0 + 8) x1 = Math.max(x0 + 8, rightBorderLeft - 2);
+
+  return { x0, y0, x1, y1 };
+}
+
+/**
+ * Erases residual tilted box borders and solid left-edge badge blobs via 4-connected components.
+ * Preserves all handwritten letters (which are compact, non-spanning strokes).
+ */
+function eraseBorderAndBadgeComponents(img: Uint8Array, w: number, h: number): void {
+  const darkThresh = 195;
+  const visited = new Uint8Array(w * h);
+  const qx = new Int32Array(w * h);
+  const qy = new Int32Array(w * h);
+  const compPixels = new Int32Array(w * h);
+
+  for (let sy = 0; sy < h; sy++) {
+    for (let sx = 0; sx < w; sx++) {
+      const sIdx = sy * w + sx;
+      if (visited[sIdx] || img[sIdx] >= darkThresh) continue;
+
+      let head = 0;
+      let tail = 0;
+      qx[tail] = sx;
+      qy[tail] = sy;
+      tail++;
+      visited[sIdx] = 1;
+
+      let minX = sx;
+      let maxX = sx;
+      let minY = sy;
+      let maxY = sy;
+      let count = 0;
+
+      while (head < tail) {
+        const cx = qx[head];
+        const cy = qy[head];
+        head++;
+        const idx = cy * w + cx;
+        compPixels[count++] = idx;
+
+        if (cx < minX) minX = cx;
+        if (cx > maxX) maxX = cx;
+        if (cy < minY) minY = cy;
+        if (cy > maxY) maxY = cy;
+
+        // 8-connectivity catches slightly diagonal/tilted 1px border lines cleanly
+        for (let dy = -1; dy <= 1; dy++) {
+          const ny = cy + dy;
+          if (ny < 0 || ny >= h) continue;
+          const nRow = ny * w;
+          for (let dx = -1; dx <= 1; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            const nx = cx + dx;
+            if (nx < 0 || nx >= w) continue;
+            const nIdx = nRow + nx;
+            if (!visited[nIdx] && img[nIdx] < darkThresh) {
+              visited[nIdx] = 1;
+              qx[tail] = nx;
+              qy[tail] = ny;
+              tail++;
+            }
+          }
+        }
+      }
+
+      const bw = maxX - minX + 1;
+      const bh = maxY - minY + 1;
+      const fillRatio = count / (bw * bh);
+
+      const isLongHorizontalBorder = bw > w * 0.42 && bh <= Math.max(8, h * 0.35) && (minY <= 4 || maxY >= h - 5);
+      const isSpanningFrame = bw > w * 0.55 && bh > h * 0.65 && fillRatio < 0.28;
+      const isEdgeVerticalBar =
+        bh > h * 0.65 &&
+        bw <= Math.max(5, w * 0.03) &&
+        (minX <= 4 || maxX >= w - 5);
+      const isLeftSolidBadge =
+        minX <= 4 &&
+        maxX <= Math.floor(w * 0.20) &&
+        bh > h * 0.45 &&
+        bw >= 8 &&
+        fillRatio > 0.58;
+
+      if (isLongHorizontalBorder || isSpanningFrame || isEdgeVerticalBar || isLeftSolidBadge) {
+        for (let k = 0; k < count; k++) {
+          img[compPixels[k]] = 255;
+        }
+      }
+    }
+  }
+}
+
+/**
+ * Fast O(W*H) integral-image local background estimation + faint-pencil adaptive contrast enhancement.
+ */
+function enhanceHandwritingGray(gray: Uint8Array, w: number, h: number): {
+  out: Uint8Array;
+  hasInk: boolean;
+  inkCoverage: number;
+} {
+  const stride = w + 1;
+  const integ = new Float64Array(stride * (h + 1));
+  for (let y = 0; y < h; y++) {
+    let rowSum = 0;
+    const rowOff = y * w;
+    const iRow = (y + 1) * stride;
+    const iPrev = y * stride;
+    for (let x = 0; x < w; x++) {
+      rowSum += gray[rowOff + x];
+      integ[iRow + x + 1] = integ[iPrev + x + 1] + rowSum;
+    }
+  }
+
+  const rad = Math.max(10, Math.min(28, Math.round(h * 0.45)));
+  const norm = new Uint8Array(w * h);
+  const hist = new Int32Array(256);
+
+  for (let y = 0; y < h; y++) {
+    const ya = Math.max(0, y - rad);
+    const yb = Math.min(h - 1, y + rad);
+    const iA = ya * stride;
+    const iB = (yb + 1) * stride;
+    for (let x = 0; x < w; x++) {
+      const xa = Math.max(0, x - rad);
+      const xb = Math.min(w - 1, x + rad);
+      const area = (xb - xa + 1) * (yb - ya + 1);
+      const sum = integ[iB + xb + 1] - integ[iA + xb + 1] - integ[iB + xa] + integ[iA + xa];
+      const localMean = sum / area;
+      const localBg = Math.min(255, Math.max(40, localMean * 1.04));
+      const v = Math.max(0, Math.min(255, Math.round((gray[y * w + x] / localBg) * 255)));
+      norm[y * w + x] = v;
+      hist[v]++;
+    }
+  }
+
+  const total = w * h;
+  let acc = 0;
+  let p005 = 0;
+  let p02 = 0;
+  let p75 = 250;
+  let got005 = false;
+  let got02 = false;
+  for (let v = 0; v < 256; v++) {
+    acc += hist[v];
+    if (!got005 && acc >= total * 0.005) {
+      p005 = v;
+      got005 = true;
+    }
+    if (!got02 && acc >= total * 0.02) {
+      p02 = v;
+      got02 = true;
+    }
+    if (acc >= total * 0.75) {
+      p75 = v;
+      break;
+    }
+  }
+
+  if (p75 - p005 < 12) {
+    const blank = new Uint8Array(w * h);
+    blank.fill(255);
+    return { out: blank, hasInk: false, inkCoverage: 0 };
+  }
+
+  const whitePoint = Math.max(p005 + 14, Math.min(248, p75 - 6));
+  const blackPoint = Math.max(0, Math.min(whitePoint - 12, p02 - 8));
+  const invSpan = 1 / (whitePoint - blackPoint);
+  const gamma = p02 > 165 ? 1.85 : p02 > 120 ? 1.35 : 1.05;
+
+  const out = new Uint8Array(w * h);
+  for (let i = 0; i < total; i++) {
+    const t = Math.max(0, Math.min(1, (norm[i] - blackPoint) * invSpan));
+    out[i] = Math.round(Math.pow(t, gamma) * 255);
+  }
+
+  // Strip residual tilted box lines and left-edge solid badges cleanly
+  eraseBorderAndBadgeComponents(out, w, h);
+
+  let inkPixels = 0;
+  for (let i = 0; i < total; i++) {
+    if (out[i] < 200) inkPixels++;
+  }
+
+  const inkCoverage = inkPixels / total;
+  return {
+    out,
+    hasInk: inkCoverage > 0.0025,
+    inkCoverage,
+  };
+}
+
+/**
+ * Full preprocessing pipeline targeting PP-OCRv5 mobile recognition (`height = 48`).
+ */
+export function preprocessNameCropForOcr(
+  rgba: Uint8ClampedArray,
+  width: number,
+  height: number,
+  targetHeight: number = 48,
+  widthScale: number = 1.12,
+): PreprocessedNameImage {
+  const gray = new Uint8Array(width * height);
+  for (let i = 0, p = 0; i < gray.length; i++, p += 4) {
+    gray[i] = Math.round(0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]);
+  }
+
+  // 1. Rough inner box bounds
+  const { x0, y0, x1, y1 } = findInnerBoxBounds(gray, width, height);
+  const cw = Math.max(8, x1 - x0 + 1);
+  const ch = Math.max(8, y1 - y0 + 1);
+
+  const cropped = new Uint8Array(cw * ch);
+  for (let y = 0; y < ch; y++) {
+    const srcOff = (y0 + y) * width + x0;
+    cropped.set(gray.subarray(srcOff, srcOff + cw), y * cw);
+  }
+
+  // 2. Illumination normalization + faint pencil stretch + connected-component border cleanup
+  const { out: enh, hasInk, inkCoverage } = enhanceHandwritingGray(cropped, cw, ch);
+
+  if (!hasInk) {
+    const empty = new Uint8ClampedArray(64 * targetHeight * 4);
+    empty.fill(255);
+    return { rgba: empty, width: 64, height: targetHeight, hasInk: false, inkCoverage: 0 };
+  }
+
+  // 3. Tight ink bounding box (ignore isolated 1px speckles)
+  let minX = cw;
+  let maxX = -1;
+  let minY = ch;
+  let maxY = -1;
+  const inkThresh = 205;
+
+  for (let y = 0; y < ch; y++) {
+    let rowHits = 0;
+    const off = y * cw;
+    for (let x = 0; x < cw; x++) {
+      if (enh[off + x] < inkThresh) rowHits++;
+    }
+    if (rowHits >= 2) {
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+  }
+  for (let x = 0; x < cw; x++) {
+    let colHits = 0;
+    for (let y = Math.max(0, minY); y <= Math.min(ch - 1, maxY); y++) {
+      if (enh[y * cw + x] < inkThresh) colHits++;
+    }
+    if (colHits >= 1) {
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+    }
+  }
+
+  if (maxX <= minX || maxY <= minY) {
+    minX = 0;
+    maxX = cw - 1;
+    minY = 0;
+    maxY = ch - 1;
+  }
+
+  const inkW = maxX - minX + 1;
+  const inkH = maxY - minY + 1;
+
+  // Tight vertical padding (3px) keeps letters tall (~42/48 px) so PP-OCRv5 gets full CTC width!
+  const padY = Math.max(2, Math.round(inkH * 0.09));
+  const padX = Math.max(6, Math.round(inkH * 0.25));
+  const outW = inkW + padX * 2;
+  const outH = inkH + padY * 2;
+
+  const padded = new Uint8Array(outW * outH);
+  padded.fill(255);
+  for (let y = 0; y < inkH; y++) {
+    const srcOff = (minY + y) * cw + minX;
+    padded.set(enh.subarray(srcOff, srcOff + inkW), (padY + y) * outW + padX);
+  }
+
+  const finalH = targetHeight;
+  const finalW = Math.max(64, Math.min(960, Math.round((outW / outH) * finalH * widthScale)));
+
+  // Bilinear resample to exact (finalW x finalH) RGBA
+  const outRgba = new Uint8ClampedArray(finalW * finalH * 4);
+  const scaleX = (outW - 1) / Math.max(1, finalW - 1);
+  const scaleY = (outH - 1) / Math.max(1, finalH - 1);
+
+  for (let y = 0; y < finalH; y++) {
+    const sy = y * scaleY;
+    const yA = Math.floor(sy);
+    const yB = Math.min(outH - 1, yA + 1);
+    const fy = sy - yA;
+    const rowA = yA * outW;
+    const rowB = yB * outW;
+    for (let x = 0; x < finalW; x++) {
+      const sx = x * scaleX;
+      const xA = Math.floor(sx);
+      const xB = Math.min(outW - 1, xA + 1);
+      const fx = sx - xA;
+      const top = padded[rowA + xA] * (1 - fx) + padded[rowA + xB] * fx;
+      const bot = padded[rowB + xA] * (1 - fx) + padded[rowB + xB] * fx;
+      const v = Math.max(0, Math.min(255, Math.round(top * (1 - fy) + bot * fy)));
+      const o = (y * finalW + x) * 4;
+      outRgba[o] = v;
+      outRgba[o + 1] = v;
+      outRgba[o + 2] = v;
+      outRgba[o + 3] = 255;
+    }
+  }
+
+  return {
+    rgba: outRgba,
+    width: finalW,
+    height: finalH,
+    hasInk: true,
+    inkCoverage,
+  };
+}

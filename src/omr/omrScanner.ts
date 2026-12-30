@@ -277,22 +277,24 @@ export function buildCanonicalTemplate(numQuestions: number, options: string[]):
     questions.push(qBubbles);
   }
 
-  // Name box crop in straightened canonical space
-  const headerH =
-    layout === "10" || layout === "20" ? boxH * 0.88 * 0.3 : boxH * 0.9 * 0.2;
+  // Name box crop in straightened canonical space — cleanly inside left "By Sir Halim" badge
+  // and full width across the printed Nama rectangle so long names never clip on the right!
+  const padY = layout === "10" || layout === "20" ? boxW * 0.06 : boxW * 0.05;
+  const innerH = boxH - padY * 2;
+  const headerH = layout === "10" || layout === "20" ? innerH * 0.30 : innerH * 0.20;
   const nameCropRect: Rect2D =
     layout === "10" || layout === "20"
       ? {
-          x: Math.max(0, boxX + boxW * 0.04),
-          y: Math.max(0, boxY + boxH * 0.05 + headerH * 0.15),
-          width: boxW * 0.82,
-          height: headerH * 0.42,
+          x: Math.max(0, boxX + boxW * 0.055),
+          y: Math.max(0, boxY + padY + headerH * 0.14),
+          width: boxW * 0.81,
+          height: headerH * 0.36,
         }
       : {
-          x: Math.max(0, boxX + boxW * 0.04),
-          y: Math.max(0, boxY + boxH * 0.04 + headerH * 0.35),
-          width: boxW * 0.62,
-          height: headerH * 0.65,
+          x: Math.max(0, boxX + boxW * 0.045),
+          y: Math.max(0, boxY + padY + headerH * 0.42),
+          width: boxW * 0.56,
+          height: headerH * 0.56,
         };
 
   return {

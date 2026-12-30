@@ -46,6 +46,14 @@ budget_tokens: 1000
 - Disahkan 430/430 soalan (100.00%) merentas 14 senario tekanan sintetik SVG+`sharp` dan `npm run build` lulus tanpa ralat.
 - Sandaran penuh kod sumber diselaraskan ke `/Users/halimroslan/NEW CIDS SUITES PRO/CikguScan_Pre_OMR_SVM_Engine_Backup_20261230`.
 
+### OCR Tulisan Tangan Lokal (PP-OCRv5 ONNX) + Roster Kelas (v7.1)
+- Membuang sepenuhnya `verifikasiAI` (transkripsi nama / pengesahan imbasan Gemini API) daripada aliran imbasan OMR; widget AI Chat terapung & carta SVG dikekalkan.
+- Enjin OCR tulisan tangan 100% lokal & offline menggunakan `en_PP-OCRv5_mobile_rec` (7.5 MB CTC ONNX) + `onnxruntime-web/wasm` dalam Web Worker (`src/omr/ocrWorker.ts`, `src/omr/localNameOcr.ts`, aset dalam `public/ocr/` & `public/ort/` dengan cache kekal PWA `cikguscan-local-ocr-v1`).
+- Pra-pemprosesan keratan nama (`src/omr/namePreprocess.ts`) membuang bingkai kotak & lencana kiri secara automatik serta menajamkan pensel 2B pudar; `nameCropRect` dalam `src/omr/omrScanner.ts` diperbetul untuk 10/20/30/40 soalan.
+- Pengurus Roster Kelas & padanan fuzzy nama Melayu (`src/omr/rosterMatcher.ts`) ditambah dalam `#modal-kelas` dan suntingan 1-ketik + cip cadangan + baca semula OCR ditambah dalam `#modal-rekod`.
+- Disahkan 6/6 (100%) nama boleh baca pada tangkap layar sebenar kelas 5 Farabi dan 430/430 (100%) regresi enjin OMR.
+- Sandaran pra-suntingan: `/Users/halimroslan/NEW CIDS SUITES PRO/CikguScan_Pre_LocalOCR_Roster_Backup_20261230`.
+
 ---
 
 ## 🚀 Next phase (Fasa 6: Migrasi Supabase & Realtime Cloud Sync)

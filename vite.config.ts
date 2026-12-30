@@ -51,8 +51,25 @@ export default defineConfig(({mode}) => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg}'],
+          globIgnores: ['**/ort/**', '**/ocr/**'],
           navigateFallback: '/',
-          cleanupOutdatedCaches: true
+          cleanupOutdatedCaches: true,
+          runtimeCaching: [
+            {
+              urlPattern: /\/(ocr|ort)\/.+/,
+              handler: 'CacheFirst',
+              options: {
+                cacheName: 'cikguscan-local-ocr-v1',
+                expiration: {
+                  maxEntries: 10,
+                  maxAgeSeconds: 60 * 60 * 24 * 180,
+                },
+                cacheableResponse: {
+                  statuses: [0, 200],
+                },
+              },
+            },
+          ],
         },
         devOptions: {
           enabled: true,
@@ -61,6 +78,12 @@ export default defineConfig(({mode}) => {
         }
       })
     ],
+    worker: {
+      format: 'es',
+    },
+    optimizeDeps: {
+      exclude: ['onnxruntime-web'],
+    },
     define: {
       'process.env.GEMINI_API_KEY': JSON.stringify(env.GEMINI_API_KEY || env.VITE_GEMINI_API_KEY || process.env.GEMINI_API_KEY || ""),
     },
