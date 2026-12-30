@@ -83,6 +83,7 @@ import {
 } from "./omr/localNameOcr";
 import {
   loadClassRoster,
+  matchNameToRoster,
   parseRosterText,
   rosterDocId,
   saveClassRoster,
@@ -1486,10 +1487,63 @@ document.getElementById("btn-tutup-modal-roster-x")?.addEventListener("click", t
 document.getElementById("btn-batal-roster")?.addEventListener("click", tutupModalRosterKelas);
 
 document.getElementById("btn-simpan-roster")?.addEventListener("click", () => {
-  const saved = simpanRosterDariModal();
   const kelas = rosterModalKelasAktif;
+  const saved = simpanRosterDariModal();
   tutupModalRosterKelas();
-  if (kelas) {
+  if (!kelas) return;
+
+  // 1. Instantly re-match any existing records of this class that already have raw OCR text
+  let instantMatched = 0;
+  const classRecords = (window.senaraiRekodKelas || []).filter(
+    (r: any) => (r.kelas || "Kelas Umum").trim().toLowerCase() === kelas.trim().toLowerCase(),
+  );
+
+  if (saved.length > 0 && classRecords.length > 0) {
+    const usedNames = new Set<string>();
+    for (const r of classRecords) {
+      if (r.namaOcrMentah) {
+        const res = matchNameToRoster(r.namaOcrMentah, saved, usedNames);
+        if (res.finalName) {
+          r.namaDiramal = res.finalName;
+          r.namaDariRoster = res.matchedFromRoster;
+          r.namaCalonCadangan = res.candidates;
+          if (res.matchedFromRoster) usedNames.add(res.finalName.toUpperCase());
+          instantMatched++;
+          syncRekodKeCloud(r).catch(() => {});
+        }
+      }
+    }
+    if (instantMatched > 0) {
+      simpanRekodLokal();
+      paparAnalisisUI();
+    }
+  }
+
+  // 2. Check for previously-scanned records of this class that have name images but no roster-matched name yet
+  const pendingOcrRecords =
+    saved.length > 0
+      ? classRecords.filter((r: any) => r.imejNama && (!r.namaDiramal || !r.namaDariRoster))
+      : [];
+
+  if (pendingOcrRecords.length > 0) {
+    paparConfirm(
+      `Roster Disimpan (${saved.length} Murid)`,
+      `Ditemui ${pendingOcrRecords.length} rekod imbasan sedia ada untuk kelas "${kelas}" yang belum dipadankan dengan roster. Jalankan transkripsi nama OCR Lokal sekarang secara percuma?`,
+      () => {
+        const firstPid = pendingOcrRecords[0]?.pentaksiranId;
+        tukarTab("analisis");
+        if (firstPid && firstPid !== "umum") {
+          openAnalisisDetails(firstPid);
+        }
+        const dd = document.getElementById("filter-kelas-dropdown") as HTMLSelectElement | null;
+        if (dd && Array.from(dd.options).some((o) => o.value === kelas)) {
+          dd.value = kelas;
+          paparAnalisisUI();
+        }
+        jalankanOcrPukalRekod(pendingOcrRecords);
+      },
+    );
+  } else {
     paparAlert(
       "Roster Disimpan",
       saved.length > 0
@@ -3377,6 +3431,8 @@ function paparAnalisisUI() {
   document.getElementById("jumlah-rekod")!.innerText =
     filteredRecords.length.toString();
 
+  kemaskiniBarOcrPukal(filteredRecords);
+
   if (filteredRecords.length === 0) {
     container.innerHTML =
       '<div class="text-center py-10 px-4 text-apple-textMuted font-medium"><svg class="w-12 h-12 mx-auto text-gray-500 mb-3" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="1.5" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z"></path></svg>Belum ada sebarang rekod imbasan.</div>';
@@ -3444,6 +3500,196 @@ function paparAnalisisUI() {
 document
   .getElementById("filter-kelas-dropdown")!
   .addEventListener("change", paparAnalisisUI);
+
+let isBatchOcrRunning = false;
+let cancelBatchOcrRequested = false;
+
+function getFilteredAnalisisRecords(): any[] {
+  const dropdown = document.getElementById("filter-kelas-dropdown") as HTMLSelectElement | null;
+  const filterValue = dropdown ? dropdown.value : "Semua";
+  let baseRecords = window.senaraiRekodKelas || [];
+  if (window.currentPentaksiranId) {
+    baseRecords = baseRecords.filter(
+      (r: any) => (r.pentaksiranId || "umum") === window.currentPentaksiranId,
+    );
+  }
+  if (filterValue !== "Semua") {
+    return baseRecords.filter((r: any) => (r.kelas || "Kelas Umum") === filterValue);
+  }
+  return baseRecords;
+}
+
+function kemaskiniBarOcrPukal(filteredRecords: any[]) {
+  const bar = document.getElementById("bar-ocr-pukal");
+  const infoEl = document.getElementById("ocr-pukal-info");
+  const btn = document.getElementById("btn-ocr-pukal") as HTMLButtonElement | null;
+  if (!bar || !infoEl || !btn) return;
+
+  const withImg = filteredRecords.filter((r: any) => Boolean(sanitizeImageSrc(r.imejNama)));
+  if (window.modAnalisisSemasa !== "individu" || withImg.length === 0) {
+    if (!isBatchOcrRunning) {
+      bar.classList.add("hidden");
+      bar.classList.remove("flex");
+    }
+    return;
+  }
+
+  bar.classList.remove("hidden");
+  bar.classList.add("flex");
+
+  if (isBatchOcrRunning) {
+    btn.innerText = "Hentikan";
+    btn.className =
+      "px-3.5 py-2 rounded-full bg-red-500 hover:bg-red-600 text-white text-xs font-bold shadow-sm transition-all active:scale-95 shrink-0 cursor-pointer";
+    return;
+  }
+
+  btn.className =
+    "px-3.5 py-2 rounded-full bg-apple-blue hover:bg-apple-blueHover text-white text-xs font-bold shadow-sm transition-all active:scale-95 shrink-0 cursor-pointer";
+
+  const unmatched = withImg.filter((r: any) => {
+    const k = r.kelas || "Kelas Umum";
+    const hasRoster = loadClassRoster(window.currentUser || "local", k).length > 0;
+    return !r.namaDiramal || (hasRoster && !r.namaDariRoster);
+  });
+
+  if (unmatched.length > 0) {
+    infoEl.innerText = `${unmatched.length} daripada ${withImg.length} rekod belum ada padanan nama.`;
+    btn.innerText = `Baca Nama (${unmatched.length})`;
+  } else {
+    infoEl.innerText = `Semua ${withImg.length} rekod sudah mempunyai nama.`;
+    btn.innerText = `Baca Semula (${withImg.length})`;
+  }
+}
+
+async function jalankanOcrPukalRekod(targetRecords: any[]) {
+  if (isBatchOcrRunning) {
+    cancelBatchOcrRequested = true;
+    return;
+  }
+
+  const queue = targetRecords.filter((r: any) => Boolean(sanitizeImageSrc(r.imejNama)));
+  if (queue.length === 0) {
+    paparAlert("Tiada Imej", "Tiada keratan imej nama ditemui untuk dibaca.");
+    return;
+  }
+
+  isBatchOcrRunning = true;
+  cancelBatchOcrRequested = false;
+
+  const bar = document.getElementById("bar-ocr-pukal");
+  const progWrap = document.getElementById("ocr-pukal-progress-wrap");
+  const progBar = document.getElementById("ocr-pukal-progress-bar") as HTMLElement | null;
+  const progText = document.getElementById("ocr-pukal-progress-text");
+
+  if (bar) {
+    bar.classList.remove("hidden");
+    bar.classList.add("flex");
+  }
+  if (progWrap) {
+    progWrap.classList.remove("hidden");
+    progWrap.classList.add("flex");
+  }
+  if (progBar) progBar.style.width = "3%";
+  if (progText) progText.innerText = `Memulakan enjin OCR lokal (0 / ${queue.length})...`;
+  kemaskiniBarOcrPukal(getFilteredAnalisisRecords());
+
+  // Seed already-matched names per class so duplicate tie-breaking stays accurate
+  const matchedByClass = new Map<string, Set<string>>();
+  for (const r of window.senaraiRekodKelas || []) {
+    if (r?.namaDiramal && r?.namaDariRoster) {
+      const k = (r.kelas || "Kelas Umum").trim().toLowerCase();
+      if (!matchedByClass.has(k)) matchedByClass.set(k, new Set());
+      matchedByClass.get(k)!.add(String(r.namaDiramal).toUpperCase());
+    }
+  }
+
+  let updatedCount = 0;
+  let rosterMatchCount = 0;
+
+  try {
+    for (let i = 0; i < queue.length; i++) {
+      if (cancelBatchOcrRequested) break;
+
+      const rekod = queue[i];
+      const kelas = rekod.kelas || window.kelasSemasa || "Kelas Umum";
+      const kKey = kelas.trim().toLowerCase();
+      if (!matchedByClass.has(kKey)) matchedByClass.set(kKey, new Set());
+      const usedSet = matchedByClass.get(kKey)!;
+
+      if (progText) {
+        progText.innerText = `Membaca nama ${i + 1} / ${queue.length} (OCR Lokal)...`;
+      }
+      if (progBar) {
+        progBar.style.width = `${Math.max(5, Math.round(((i + 1) / queue.length) * 100))}%`;
+      }
+
+      const res = await recognizeStudentNameFromDataUrl(
+        rekod.imejNama,
+        kelas,
+        window.currentUser || "local",
+        usedSet,
+        (ev) => {
+          if (!progText) return;
+          if (ev.status === "downloading" && ev.progress !== null) {
+            progText.innerText = `Memuat turun model OCR lokal (${ev.progress}%)...`;
+          }
+        },
+      );
+
+      if (res && (res.finalName || res.candidates.length > 0)) {
+        rekod.namaDiramal = res.finalName || rekod.namaDiramal;
+        rekod.namaOcrMentah = res.rawOcr;
+        rekod.namaDariRoster = res.matchedFromRoster;
+        rekod.namaCalonCadangan = res.candidates;
+        if (res.matchedFromRoster && res.finalName) {
+          usedSet.add(res.finalName.toUpperCase());
+          rosterMatchCount++;
+        }
+        updatedCount++;
+        syncRekodKeCloud(rekod).catch(() => {});
+      }
+
+      // Refresh UI live every 3 records (and on the last record)
+      if ((i + 1) % 3 === 0 || i === queue.length - 1) {
+        simpanRekodLokal();
+        paparAnalisisUI();
+      }
+    }
+  } finally {
+    isBatchOcrRunning = false;
+    simpanRekodLokal();
+    if (progWrap) {
+      progWrap.classList.add("hidden");
+      progWrap.classList.remove("flex");
+    }
+    paparAnalisisUI();
+
+    if (!cancelBatchOcrRequested) {
+      paparAlert(
+        "Transkripsi Nama Selesai",
+        `Berjaya memproses ${updatedCount} daripada ${queue.length} rekod (${rosterMatchCount} dipadankan tepat dengan roster kelas). Cikgu boleh klik mana-mana rekod untuk semakan atau suntingan 1-sentuhan.`,
+      );
+    }
+    cancelBatchOcrRequested = false;
+  }
+}
+
+document.getElementById("btn-ocr-pukal")?.addEventListener("click", () => {
+  if (isBatchOcrRunning) {
+    cancelBatchOcrRequested = true;
+    return;
+  }
+  const filtered = getFilteredAnalisisRecords().filter((r: any) =>
+    Boolean(sanitizeImageSrc(r.imejNama)),
+  );
+  const unmatched = filtered.filter((r: any) => {
+    const k = r.kelas || "Kelas Umum";
+    const hasRoster = loadClassRoster(window.currentUser || "local", k).length > 0;
+    return !r.namaDiramal || (hasRoster && !r.namaDariRoster);
+  });
+  jalankanOcrPukalRekod(unmatched.length > 0 ? unmatched : filtered);
+});
 
 function renderAnalisisKelasHtml(records: any) {
   let totalMarkah = records

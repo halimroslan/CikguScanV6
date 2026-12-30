@@ -177,18 +177,28 @@ export async function recognizeStudentNameFromDataUrl(
     const img = new Image();
     img.crossOrigin = "anonymous";
     img.onload = async () => {
-      const c = document.createElement("canvas");
-      c.width = img.naturalWidth || img.width;
-      c.height = img.naturalHeight || img.height;
-      c.getContext("2d")!.drawImage(img, 0, 0);
-      const res = await recognizeStudentNameFromCanvas(
-        c,
-        kelas,
-        userKey,
-        alreadyScannedNames,
-        onProgress,
-      );
-      resolve(res);
+      try {
+        const c = document.createElement("canvas");
+        c.width = img.naturalWidth || img.width;
+        c.height = img.naturalHeight || img.height;
+        const ctx = c.getContext("2d");
+        if (!ctx || c.width < 8 || c.height < 8) {
+          resolve(null);
+          return;
+        }
+        ctx.drawImage(img, 0, 0);
+        const res = await recognizeStudentNameFromCanvas(
+          c,
+          kelas,
+          userKey,
+          alreadyScannedNames,
+          onProgress,
+        );
+        resolve(res);
+      } catch (e) {
+        console.warn("Gagal memproses imej untuk OCR lokal:", e);
+        resolve(null);
+      }
     };
     img.onerror = () => resolve(null);
     img.src = imageUrl;

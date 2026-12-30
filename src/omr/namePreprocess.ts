@@ -44,38 +44,63 @@ function findInnerBoxBounds(
       break;
     }
   }
-  const borderThresh = Math.min(165, Math.round(p10 + (p85 - p10) * 0.45));
+  const borderThresh = Math.min(165, Math.round(p10 + (p85 - p10) * 0.42));
 
-  // Horizontal projection
+  // Compute dark fraction AND longest horizontal dark run per row (printed borders are continuous lines,
+  // whereas handwritten names are broken into short letter strokes).
   const rowDarkFrac = new Float32Array(h);
+  const rowMaxRunFrac = new Float32Array(h);
   for (let y = 0; y < h; y++) {
     let dark = 0;
+    let curRun = 0;
+    let maxRun = 0;
     const off = y * w;
     for (let x = 0; x < w; x++) {
-      if (gray[off + x] < borderThresh) dark++;
+      if (gray[off + x] < borderThresh) {
+        dark++;
+        curRun++;
+        if (curRun > maxRun) maxRun = curRun;
+      } else {
+        curRun = 0;
+      }
     }
     rowDarkFrac[y] = dark / w;
+    rowMaxRunFrac[y] = maxRun / w;
   }
+
+  const isHorizontalBorderRow = (y: number) =>
+    rowDarkFrac[y] > 0.42 || (rowDarkFrac[y] > 0.28 && rowMaxRunFrac[y] > 0.22);
 
   let y0 = 0;
   let y1 = h - 1;
 
-  const topSearchEnd = Math.floor(h * 0.42);
+  // Scan INWARD from top edge: stop as soon as the first printed border band finishes so we never cut into handwriting!
+  const topSearchEnd = Math.floor(h * 0.34);
+  let sawTopBorder = false;
   let topBorderBottom = -1;
   for (let y = 0; y < topSearchEnd; y++) {
-    if (rowDarkFrac[y] > 0.35) topBorderBottom = y;
-  }
-  if (topBorderBottom >= 0) y0 = Math.min(h - 4, topBorderBottom + 2);
-
-  const botSearchStart = Math.max(y0 + Math.floor(h * 0.25), Math.floor(h * 0.52));
-  let botBorderTop = -1;
-  for (let y = botSearchStart; y < h; y++) {
-    if (rowDarkFrac[y] > 0.35) {
-      botBorderTop = y;
+    if (isHorizontalBorderRow(y)) {
+      sawTopBorder = true;
+      topBorderBottom = y;
+    } else if (sawTopBorder) {
       break;
     }
   }
-  if (botBorderTop > y0 + 6) y1 = Math.max(y0 + 4, botBorderTop - 2);
+  if (topBorderBottom >= 0) y0 = Math.min(h - 6, topBorderBottom + 2);
+
+  // Scan INWARD from bottom edge: finds the bottom rectangle border cleanly without ever cutting into letters!
+  const botSearchEnd = Math.max(y0 + Math.floor(h * 0.32), Math.floor(h * 0.62));
+  let sawBotBorder = false;
+  let botBorderTop = -1;
+  for (let y = h - 1; y >= botSearchEnd; y--) {
+    if (isHorizontalBorderRow(y)) {
+      sawBotBorder = true;
+      botBorderTop = y;
+    } else if (sawBotBorder) {
+      break;
+    }
+  }
+  if (botBorderTop > y0 + 8) y1 = Math.max(y0 + 6, botBorderTop - 2);
 
   // Vertical projection inside [y0..y1]
   const innerH = Math.max(1, y1 - y0 + 1);
@@ -91,26 +116,28 @@ function findInnerBoxBounds(
   let x0 = 0;
   let x1 = w - 1;
 
-  const leftSearchEnd = Math.floor(w * 0.32);
+  const leftSearchEnd = Math.floor(w * 0.28);
   let leftBorderRight = -1;
   for (let x = 0; x < leftSearchEnd; x++) {
-    if (colDarkFrac[x] > 0.52) leftBorderRight = x;
+    if (colDarkFrac[x] > 0.55) leftBorderRight = x;
   }
   if (leftBorderRight >= 0) {
     let cur = leftBorderRight;
-    while (cur < leftSearchEnd + 4 && cur < w - 8 && colDarkFrac[cur] > 0.32) cur++;
+    while (cur < leftSearchEnd + 4 && cur < w - 8 && colDarkFrac[cur] > 0.35) cur++;
     x0 = Math.min(w - 8, cur + 2);
   }
 
-  const rightSearchStart = Math.max(x0 + 10, Math.floor(w * 0.84));
+  // On 40-question sheets, both the right name-box border (~85%) and next-box edge (~95%) may appear.
+  // Pick the leftmost tall vertical bar inside [74%..100%] so both borders are trimmed cleanly.
+  const rightSearchStart = Math.max(x0 + 16, Math.floor(w * 0.74));
   let rightBorderLeft = -1;
   for (let x = rightSearchStart; x < w; x++) {
-    if (colDarkFrac[x] > 0.52) {
+    if (colDarkFrac[x] > 0.65) {
       rightBorderLeft = x;
       break;
     }
   }
-  if (rightBorderLeft > x0 + 8) x1 = Math.max(x0 + 8, rightBorderLeft - 2);
+  if (rightBorderLeft > x0 + 12) x1 = Math.max(x0 + 12, rightBorderLeft - 2);
 
   return { x0, y0, x1, y1 };
 }
@@ -376,8 +403,8 @@ export function preprocessNameCropForOcr(
   const inkH = maxY - minY + 1;
 
   // Tight vertical padding (3px) keeps letters tall (~42/48 px) so PP-OCRv5 gets full CTC width!
-  const padY = Math.max(2, Math.round(inkH * 0.09));
-  const padX = Math.max(6, Math.round(inkH * 0.25));
+  const padY = Math.max(3, Math.round(inkH * 0.14));
+  const padX = Math.max(8, Math.round(inkH * 0.28));
   const outW = inkW + padX * 2;
   const outH = inkH + padY * 2;
 
