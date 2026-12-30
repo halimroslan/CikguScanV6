@@ -86,6 +86,7 @@ import {
   parseRosterText,
   saveClassRoster,
 } from "./omr/rosterMatcher";
+import { generateOmrSheetPdfBlob } from "./omr/omrPdfGenerator";
 
 declare global {
   interface Window {
@@ -3277,24 +3278,119 @@ function startPrintLoading(btnId: string, text: string) {
   };
 }
 
-function executePrint(revertBtn: (() => void) | null) {
-  // Menggunakan requestAnimationFrame untuk mengelakkan Safari terbelenggu
-  // semasa menukar layout untuk pencetakan.
-  requestAnimationFrame(() => {
-    requestAnimationFrame(() => {
-      try {
-        // execCommand adakalanya lebih laju dalam Safari lama/tertentu
-        if (!document.execCommand("print", false, null)) {
-          window.print();
-        }
-      } catch (e) {
-        window.print();
+function isIosDevice(): boolean {
+  const ua = navigator.userAgent || "";
+  return (
+    /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
+function isStandalonePwa(): boolean {
+  return (
+    (window.navigator as any).standalone === true ||
+    window.matchMedia?.("(display-mode: standalone)").matches === true
+  );
+}
+
+async function shareOrOpenPdfBlob(blob: Blob, fileName: string, title: string): Promise<void> {
+  const file = new File([blob], fileName, { type: "application/pdf" });
+
+  // iOS Standalone PWA (Add to Home Screen) silently blocks window.print().
+  // Native Web Share API with PDF File opens the iOS Share Sheet containing AirPrint ("Print/Cetak"),
+  // "Save to Files", WhatsApp, etc.
+  if (typeof navigator.share === "function") {
+    try {
+      const canShareFiles =
+        typeof navigator.canShare === "function" ? navigator.canShare({ files: [file] }) : true;
+      if (canShareFiles) {
+        await navigator.share({ files: [file], title });
+        return;
       }
-      if (revertBtn) {
-        setTimeout(revertBtn, 500);
+    } catch (err: any) {
+      if (err?.name === "AbortError") return; // User dismissed share sheet normally
+      console.warn("navigator.share PDF fallback:", err);
+    }
+  }
+
+  // Fallback: open PDF directly in a viewer tab or trigger download
+  const url = URL.createObjectURL(blob);
+  const opened = window.open(url, "_blank");
+  if (!opened) {
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = fileName;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+  }
+  setTimeout(() => URL.revokeObjectURL(url), 60_000);
+}
+
+function executePrint(
+  revertBtn: (() => void) | null,
+  omrPdfOptions?: { isSkema: boolean; fileName: string; title: string },
+) {
+  const finish = () => {
+    if (revertBtn) revertBtn();
+  };
+
+  // Apple WebKit silently ignores window.print() inside iPhone/iPad Home-Screen PWAs (display: standalone).
+  // Generate a crisp vector A4 PDF and open the native iOS Share / AirPrint sheet instead!
+  if (isIosDevice() && isStandalonePwa()) {
+    if (omrPdfOptions) {
+      const blob = generateOmrSheetPdfBlob(
+        window.JUMLAH_SOALAN,
+        window.PILIHAN,
+        omrPdfOptions.isSkema ? window.skemaJawapan : null,
+        omrPdfOptions.isSkema,
+      );
+      shareOrOpenPdfBlob(blob, omrPdfOptions.fileName, omrPdfOptions.title).finally(() => {
+        setTimeout(finish, 250);
+      });
+      return;
+    }
+
+    // For Laporan Analisis PDF on iOS Standalone PWA: open a self-contained printable document in Safari
+    const analisisEl = document.getElementById("cetakan-analisis-container");
+    if (analisisEl && analisisEl.innerHTML.trim()) {
+      const styles = Array.from(document.querySelectorAll('link[rel="stylesheet"], style'))
+        .map((el) => el.outerHTML)
+        .join("\n");
+      const html = `<!doctype html><html lang="ms"><head><meta charset="utf-8"/><meta name="viewport" content="width=device-width,initial-scale=1"/><title>${document.title}</title>${styles}<style>body{background:#fff;padding:16px;}@media print{.no-print-bar{display:none!important;}}</style></head><body><div class="no-print-bar" style="position:sticky;top:0;background:#0071e3;color:#fff;padding:12px 16px;border-radius:12px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;font-family:sans-serif;"><span style="font-size:13px;font-weight:600;">Tekan butang Cetak / Kongsi di Safari</span><button onclick="window.print()" style="background:#fff;color:#0071e3;border:none;padding:8px 14px;border-radius:8px;font-weight:700;font-size:13px;">Cetak / PDF</button></div>${analisisEl.innerHTML}</body></html>`;
+      const htmlBlob = new Blob([html], { type: "text/html;charset=utf-8" });
+      const url = URL.createObjectURL(htmlBlob);
+      const win = window.open(url, "_blank");
+      if (!win) {
+        paparAlert(
+          "Had Cetakan PWA iPhone",
+          "iOS menyekat cetakan terus dari ikon Skrin Utama (PWA). Sila buka CikguScan di Safari (cikguscan.vercel.app) untuk mencetak Laporan Analisis PDF.",
+        );
       }
-    });
-  });
+      setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      setTimeout(finish, 300);
+      return;
+    }
+  }
+
+  // Standard browsers (iOS Safari, Android Chrome, macOS/Windows):
+  // Call window.print() SYNCHRONOUSLY inside the click handler so iOS Safari never drops
+  // user-gesture activation (double rAF + deprecated execCommand("print") silently fails on iOS 17+).
+  let reverted = false;
+  const safeFinish = () => {
+    if (reverted) return;
+    reverted = true;
+    window.removeEventListener("afterprint", safeFinish);
+    finish();
+  };
+  window.addEventListener("afterprint", safeFinish);
+
+  try {
+    window.print();
+  } catch (e) {
+    console.error("Print error:", e);
+  }
+  setTimeout(safeFinish, 1200);
 }
 
 function kiraGredKPM(peratus: number): { gred: string; status: string; label: string } {
@@ -4466,7 +4562,11 @@ function eksportPDF() {
     janaBorangSkemaOMR();
     document.body.classList.add("mode-cetak-skema");
 
-    executePrint(revertBtn);
+    executePrint(revertBtn, {
+      isSkema: true,
+      fileName: `CikguScan_Skema_${window.JUMLAH_SOALAN}_Soalan.pdf`,
+      title: `CikguScan Skema OMR (${window.JUMLAH_SOALAN} Soalan)`,
+    });
   }
   document.getElementById("btn-print-skema")?.addEventListener("click", cetakSkema);
 
@@ -4477,7 +4577,11 @@ function eksportPDF() {
     document.body.classList.remove("mode-cetak-analisis", "mode-cetak-skema");
     updatePageOrientation("omr");
 
-    executePrint(revertBtn);
+    executePrint(revertBtn, {
+      isSkema: false,
+      fileName: `CikguScan_Borang_OMR_${window.JUMLAH_SOALAN}_Soalan.pdf`,
+      title: `CikguScan Borang OMR (${window.JUMLAH_SOALAN} Soalan)`,
+    });
   }
   document.getElementById("btn-cetak-borang-omr")?.addEventListener("click", cetakBorangOMR);
 

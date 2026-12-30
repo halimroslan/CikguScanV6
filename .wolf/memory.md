@@ -76,3 +76,12 @@ description: chronological action log per session, consolidated weekly
   3. Membina `src/omr/namePreprocess.ts` (pembuangan bingkai kotak & lencana kiri berasaskan komponen bersambung + normalisasi latar & penajaman pensel pudar), `src/omr/rosterMatcher.ts` (pengurus roster APDM/Excel + padanan fuzzy nama Melayu bertoleransi OCR), `src/omr/ocrWorker.ts`, dan `src/omr/localNameOcr.ts`.
   4. Menambah panel **Roster Nama Murid** dalam `#modal-kelas` (`index.html`) dan suntingan nama 1-ketik + cip cadangan Top-3 + autocomplete + butang **Baca Semula OCR Lokal** dalam `#modal-rekod`, serta membetulkan `nameCropRect` dalam `src/omr/omrScanner.ts` dan menukar penapis CSS kad individu kepada `contrast(118%)`.
 - **Verifikasi:** `npm run build` lulus (2.37s), 0 ralat TS dalam `src/`, 6/6 (100%) nama boleh baca pada tangkap layar sebenar 5 Farabi (tolakan selamat pada baris pudar luntur), dan 430/430 (100.00%) regresi OMR.
+- **Penyebaran:** Commit `783feb8`, push ke `origin/main`.
+
+
+## [2026-12-30] Pembetulan Cetakan iPhone PWA (Penjana PDF A4 Vektor Tulen + Synchronous Print)
+- **Isu:** Klik butang *Cetak Kertas OMR* dalam PWA Skrin Utama iPhone (`display: standalone`) tidak membuka dialog cetakan kerana Apple WebKit menyekat `window.print()` secara senyap dalam mod standalone, serta `executePrint()` lama menggunakan `requestAnimationFrame` berganda + `execCommand("print")`.
+- **Penyelesaian:**
+  1. Membina `src/omr/omrPdfGenerator.ts` (penjana PDF 1.4 A4 vektor tulen tanpa pustaka luaran: Portrait 4-up untuk ≤20 soalan, Landscape 2-up untuk 21–40 soalan, dan 1-up Skema Jawapan berpusat sejajar geometri `buildCanonicalTemplate()`).
+  2. Mengemas kini `executePrint()`, `cetakBorangOMR()`, dan `cetakSkema()` dalam `src/main.ts`: mod iOS Standalone PWA membuka iOS Share/AirPrint Sheet terus dengan fail PDF vektor (`navigator.share({ files })`), manakala pelayar biasa memanggil `window.print()` secara segerak.
+- **Verifikasi:** `npm run build` lulus (2.37s), semua PDF A4 dirender tepat melalui Apple CoreGraphics (`qlmanage`), dan ujian pusingan `skema_20.pdf` -> CoreGraphics -> `scanSheetFromRgba` mencapai 20/20 (100.0%).
