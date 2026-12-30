@@ -36,35 +36,65 @@ service cloud.firestore {
 
     function isValidUserCreate(data) {
       return data.keys().hasAll(['email', 'isPro', 'lastLogin', 'trialCompleted']) &&
+             data.keys().hasOnly(['email', 'isPro', 'lastLogin', 'trialCompleted', 'senaraiKelas', 'proExpireAt', 'trialStart']) &&
              data.email == request.auth.token.email &&
              data.isPro is bool &&
              data.lastLogin == request.time &&
              data.trialCompleted is bool &&
-             (
-               !('proExpireAt' in data) || data.proExpireAt == null || data.proExpireAt is timestamp
-             ) &&
-             (
-               !('trialStart' in data) || data.trialStart == null || data.trialStart is timestamp || data.trialStart is number
-             ) &&
-             (
-               (!data.isPro && !data.trialCompleted) || isAdmin()
-             );
+             (!('senaraiKelas' in data) || (data.senaraiKelas is list && data.senaraiKelas.size() <= 100)) &&
+             (!('proExpireAt' in data) || data.proExpireAt == null || (isAdmin() && data.proExpireAt is timestamp)) &&
+             (!('trialStart' in data) || data.trialStart == null) &&
+             ((!data.isPro && !data.trialCompleted) || isAdmin());
     }
 
-    function isValidUserUpdate(data, existingData) {
+    function isValidUserSelfUpdate(data, existingData) {
+      let changed = data.diff(existingData).affectedKeys();
       return data.keys().hasAll(['email', 'isPro', 'lastLogin']) &&
              data.email == existingData.email &&
              data.isPro is bool &&
-             data.lastLogin == request.time &&
-             (
-               !('trialCompleted' in data) || data.trialCompleted is bool
-             ) &&
-             (
-               !('proExpireAt' in data) || data.proExpireAt == null || data.proExpireAt is timestamp
-             ) &&
-             (
-               !('trialStart' in data) || data.trialStart == null || data.trialStart is timestamp || data.trialStart is number
-             );
+             changed.hasOnly(['lastLogin', 'isPro', 'proExpireAt', 'trialCompleted', 'trialStart', 'senaraiKelas']) &&
+             (!('lastLogin' in changed) || data.lastLogin == request.time) &&
+             (!('senaraiKelas' in changed) || (data.senaraiKelas is list && data.senaraiKelas.size() <= 100)) &&
+             // Non-admin can never escalate to PRO; can only downgrade an expired PRO account to false
+             (!('isPro' in changed) || (existingData.isPro == true && data.isPro == false)) &&
+             // Non-admin can never modify proExpireAt while PRO; can only clear it to null when downgrading isPro to false
+             (!('proExpireAt' in changed) || (data.isPro == false && data.proExpireAt == null)) &&
+             // 2-hour trial can only be initiated once with authoritative server time (request.time)
+             (!('trialStart' in changed) || (
+               (!('trialStart' in existingData) || existingData.trialStart == null) &&
+               !existingData.get('trialCompleted', false) &&
+               data.trialStart == request.time
+             )) &&
+             // trialCompleted can only transition false -> true (never reset to false)
+             (!('trialCompleted' in changed) || (
+               !existingData.get('trialCompleted', false) &&
+               data.trialCompleted == true
+             ));
+    }
+
+    function isValidPentaksiran(data) {
+      return data.keys().size() <= 10 &&
+             data.keys().hasAll(['nama', 'jumlahSoalan', 'skemaJawapan']) &&
+             data.nama is string && data.nama.size() > 0 && data.nama.size() <= 200 &&
+             data.jumlahSoalan is int && data.jumlahSoalan >= 1 && data.jumlahSoalan <= 40 &&
+             data.skemaJawapan is list && data.skemaJawapan.size() >= 1 && data.skemaJawapan.size() <= 40;
+    }
+
+    function isValidRekod(data) {
+      return data.keys().size() <= 20 &&
+             data.keys().hasAll(['id', 'markah', 'jumlah', 'peratus', 'butiran', 'kelas']) &&
+             data.id is string && data.id.size() > 0 && data.id.size() <= 128 &&
+             data.markah is number && data.markah >= 0 && data.markah <= 40 &&
+             data.jumlah is int && data.jumlah >= 1 && data.jumlah <= 40 &&
+             data.peratus is number && data.peratus >= 0 && data.peratus <= 100 &&
+             data.butiran is list && data.butiran.size() <= 40 &&
+             data.kelas is string && data.kelas.size() <= 100 &&
+             (!('pentaksiranId' in data) || (data.pentaksiranId is string && data.pentaksiranId.size() <= 128)) &&
+             (!('namaDiramal' in data) || data.namaDiramal == null || (data.namaDiramal is string && data.namaDiramal.size() <= 200)) &&
+             (!('namaOcrMentah' in data) || data.namaOcrMentah == null || (data.namaOcrMentah is string && data.namaOcrMentah.size() <= 200)) &&
+             (!('namaDariRoster' in data) || data.namaDariRoster is bool) &&
+             (!('namaCalonCadangan' in data) || (data.namaCalonCadangan is list && data.namaCalonCadangan.size() <= 10)) &&
+             (!('imejNama' in data) || data.imejNama == null || (data.imejNama is string && data.imejNama.size() <= 500000));
     }
 
     match /users/{userId} {
@@ -74,33 +104,41 @@ service cloud.firestore {
                        isValidId(userId) &&
                        request.auth.uid == userId &&
                        isValidUserCreate(incoming());
-      
+
       allow update: if isVerifiedEmail() &&
                        (
                          isAdmin() ||
                          (
                            request.auth.uid == userId &&
-                           isValidUserUpdate(incoming(), existing()) &&
-                           incoming().diff(existing()).affectedKeys().hasOnly(['lastLogin', 'isPro', 'proExpireAt', 'trialCompleted', 'trialStart']) &&
-                           (
-                             (existing().isPro == incoming().isPro) ||
-                             (existing().isPro == true && incoming().isPro == false) ||
-                             (existing().isPro == false && incoming().isPro == false)
-                           )
+                           isValidUserSelfUpdate(incoming(), existing())
                          )
                        );
-                       
+
       match /pentaksirans/{docId} {
-        allow read, write, delete: if isVerifiedEmail() && request.auth.uid == userId;
+        allow read, delete: if isVerifiedEmail() && request.auth.uid == userId;
+        allow create, update: if isVerifiedEmail() &&
+                                 request.auth.uid == userId &&
+                                 isValidId(docId) &&
+                                 isValidPentaksiran(incoming());
       }
+
       match /rekods/{docId} {
-        allow read, write, delete: if isVerifiedEmail() && request.auth.uid == userId;
+        allow read, delete: if isVerifiedEmail() && request.auth.uid == userId;
+        allow create, update: if isVerifiedEmail() &&
+                                 request.auth.uid == userId &&
+                                 isValidId(docId) &&
+                                 isValidRekod(incoming());
       }
     }
 
     match /user_api_keys/{docId} {
-      allow read, write: if request.auth != null && (request.auth.token.email == docId || isAdmin());
-      allow delete: if isAdmin();
+      allow read: if isVerifiedEmail() && (request.auth.token.email == docId || isAdmin());
+      allow create, update: if isVerifiedEmail() &&
+                               (request.auth.token.email == docId || isAdmin()) &&
+                               incoming().keys().hasOnly(['geminiApiKey']) &&
+                               incoming().geminiApiKey is string &&
+                               incoming().geminiApiKey.size() <= 256;
+      allow delete: if isVerifiedEmail() && (request.auth.token.email == docId || isAdmin());
     }
   }
 }

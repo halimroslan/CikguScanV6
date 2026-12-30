@@ -1,0 +1,24 @@
+rules_version = '2';
+
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isVerifiedOwner(userId) {
+      return request.auth != null &&
+             request.auth.token.email_verified == true &&
+             request.auth.uid == userId;
+    }
+
+    match /users/{userId}/rekods/{fileName} {
+      allow read, delete: if isVerifiedOwner(userId);
+      allow write: if isVerifiedOwner(userId) &&
+                      fileName.matches('^[a-zA-Z0-9_\\-]+_(nama|penuh)\\.(jpg|jpeg|png|webp)$') &&
+                      request.resource != null &&
+                      request.resource.size < 2 * 1024 * 1024 &&
+                      request.resource.contentType.matches('image/(jpeg|png|webp)');
+    }
+
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
