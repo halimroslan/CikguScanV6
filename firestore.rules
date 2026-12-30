@@ -77,7 +77,45 @@ service cloud.firestore {
              data.keys().hasAll(['nama', 'jumlahSoalan', 'skemaJawapan']) &&
              data.nama is string && data.nama.size() > 0 && data.nama.size() <= 200 &&
              data.jumlahSoalan is int && data.jumlahSoalan >= 1 && data.jumlahSoalan <= 40 &&
-             data.skemaJawapan is list && data.skemaJawapan.size() >= 1 && data.skemaJawapan.size() <= 40;
+             data.skemaJawapan is list && data.skemaJawapan.size() >= 1 && data.skemaJawapan.size() <= 40 &&
+             (!('updatedAt' in data) || data.updatedAt == request.time);
+    }
+
+    // Server-side enforcement of PRO subscription or active 2-hour trial (+5 min clock/sync grace).
+    // Prevents client-side DevTools tampering (e.g. window.isPro = true) from saving new scans after expiry.
+    function hasActiveProOrTrial(userId) {
+      return isAdmin() || (
+        exists(/databases/$(database)/documents/users/$(userId)) &&
+        hasActiveEntitlementData(get(/databases/$(database)/documents/users/$(userId)).data)
+      );
+    }
+
+    function hasActiveEntitlementData(userData) {
+      return (
+        userData.get('isPro', false) == true &&
+        (
+          !('proExpireAt' in userData) ||
+          userData.proExpireAt == null ||
+          (userData.proExpireAt is timestamp && userData.proExpireAt > request.time)
+        )
+      ) || (
+        !userData.get('trialCompleted', false) &&
+        'trialStart' in userData &&
+        userData.trialStart != null &&
+        (
+          (userData.trialStart is timestamp && request.time < userData.trialStart + duration.value(7500, 's')) ||
+          (userData.trialStart is int && request.time.toMillis() < userData.trialStart + 7500000)
+        )
+      );
+    }
+
+    function isOcrNameOnlyUpdate(newData, oldData) {
+      return newData.diff(oldData).affectedKeys().hasOnly([
+        'namaDiramal',
+        'namaOcrMentah',
+        'namaDariRoster',
+        'namaCalonCadangan'
+      ]);
     }
 
     function isValidRekod(data) {
@@ -101,7 +139,8 @@ service cloud.firestore {
       return data.keys().hasOnly(['kelas', 'names', 'updatedAt']) &&
              data.keys().hasAll(['kelas', 'names']) &&
              data.kelas is string && data.kelas.size() > 0 && data.kelas.size() <= 100 &&
-             data.names is list && data.names.size() <= 150;
+             data.names is list && data.names.size() <= 150 &&
+             (!('updatedAt' in data) || data.updatedAt == request.time);
     }
 
     match /users/{userId} {
@@ -131,10 +170,16 @@ service cloud.firestore {
 
       match /rekods/{docId} {
         allow read, delete: if isVerifiedEmail() && request.auth.uid == userId;
-        allow create, update: if isVerifiedEmail() &&
-                                 request.auth.uid == userId &&
-                                 isValidId(docId) &&
-                                 isValidRekod(incoming());
+        allow create: if isVerifiedEmail() &&
+                         request.auth.uid == userId &&
+                         isValidId(docId) &&
+                         hasActiveProOrTrial(userId) &&
+                         isValidRekod(incoming());
+        allow update: if isVerifiedEmail() &&
+                         request.auth.uid == userId &&
+                         isValidId(docId) &&
+                         (hasActiveProOrTrial(userId) || isOcrNameOnlyUpdate(incoming(), existing())) &&
+                         isValidRekod(incoming());
       }
 
       match /rosters/{docId} {

@@ -1,5 +1,10 @@
 import "./index.css";
-import * as XLSX from "xlsx";
+import {
+  createWorkbook,
+  aoaToSheet,
+  appendSheet,
+  downloadWorkbookFile,
+} from "./omr/xlsxExporter";
 import { registerSW } from "virtual:pwa-register";
 import {
   doc,
@@ -327,7 +332,7 @@ window.addEventListener("DOMContentLoaded", () => {
 
       // Set/update user profile
       const userRef = doc(db, "users", user.uid);
-      getDoc(userRef)
+      userProfileInitPromise = getDoc(userRef)
         .then(async (docSnap) => {
           let localKelasStr = localStorage.getItem("cikguscan_senarai_kelas_" + user.email) || "[]";
           let localKelasLocalStr = localStorage.getItem("cikguscan_senarai_kelas_local") || "[]";
@@ -395,7 +400,10 @@ window.addEventListener("DOMContentLoaded", () => {
 
           updateStatusHeader();
         })
-        .catch((err) => console.error("Error setting user profile", err));
+        .catch((err) => console.error("Error setting user profile", err))
+        .finally(() => {
+          userProfileInitPromise = null;
+        });
 
       getDoc(doc(db, "user_api_keys", window.currentUser))
         .then((docSnap) => {
@@ -659,10 +667,25 @@ document.getElementById("btn-tutup-admin")?.addEventListener("click", () => {
 });
 
 document.getElementById("btn-logout")?.addEventListener("click", async () => {
+  const loggedOutUser =
+    window.isLoginMode && window.currentUser && window.currentUser !== "local"
+      ? window.currentUser
+      : null;
   localStorage.removeItem("gemini_api_key");
-  if (window.isLoginMode) {
+  if (loggedOutUser) {
+    localStorage.removeItem("cikguscan_rekod_kelas_" + loggedOutUser);
+    localStorage.removeItem("cikguscan_senarai_kelas_" + loggedOutUser);
+    localStorage.removeItem("cikguscan_jumlah_" + loggedOutUser);
+    const rosterPrefix = `cikguscan_roster_${loggedOutUser.trim()}_`;
+    for (let i = localStorage.length - 1; i >= 0; i--) {
+      const k = localStorage.key(i);
+      if (k && k.startsWith(rosterPrefix)) {
+        localStorage.removeItem(k);
+      }
+    }
     await padamSemuaImejDariCache();
   }
+  window.senaraiRekodKelas = [];
   resetAIChatHistoryUI();
   signOut(auth).catch(() => {
     paparAlert("Ralat", "Gagal log keluar.");
@@ -848,8 +871,17 @@ async function muatRekodLokal() {
   }
 }
 
+let userProfileInitPromise: Promise<void> | null = null;
+let trialInitPromise: Promise<void> | null = null;
+
 async function syncRekodKeCloud(rekod: any) {
   if (!window.currentUserId || window.currentUser === "local") return;
+  if (userProfileInitPromise) {
+    await userProfileInitPromise;
+  }
+  if (trialInitPromise) {
+    await trialInitPromise;
+  }
 
   const rekodToSave = { ...rekod };
 
@@ -2964,7 +2996,20 @@ function analisisImej(sumberCanvas: HTMLCanvasElement, customGeo?: CikguScanGeo)
     if (!window.trialStart) {
       window.trialStart = Date.now();
       if (window.currentUserId) {
-        updateDoc(doc(db, "users", window.currentUserId), { trialStart: serverTimestamp(), lastLogin: serverTimestamp() }).catch(() => { });
+        const uidForTrial = window.currentUserId;
+        trialInitPromise = (async () => {
+          if (userProfileInitPromise) {
+            await userProfileInitPromise;
+          }
+          await updateDoc(doc(db, "users", uidForTrial), {
+            trialStart: serverTimestamp(),
+            lastLogin: serverTimestamp(),
+          });
+        })()
+          .catch(() => {})
+          .finally(() => {
+            trialInitPromise = null;
+          });
       }
       paparAlert("Akaun PRO Diaktifkan!", "Tahniah! Cikgu mendapat akses penuh ciri-ciri PRO untuk 2 jam seterusnya.");
       updateStatusHeader();
@@ -4132,7 +4177,7 @@ function eksportExcel() {
     window.JUMLAH_SOALAN = jumlahSoalan;
     window.skemaJawapan = skema;
 
-    const wb = XLSX.utils.book_new();
+    const wb = createWorkbook();
     let sortedRecords = [...filteredRecords].sort((a: any, b: any) => b.markah - a.markah);
 
     // 1. LEMBARAN 1: MARKAH PELAJAR
@@ -4168,7 +4213,7 @@ function eksportExcel() {
       ];
     });
 
-    const wsPelajar = XLSX.utils.aoa_to_sheet([headerPelajar, ...rowsPelajar]);
+    const wsPelajar = aoaToSheet([headerPelajar, ...rowsPelajar]);
     wsPelajar["!cols"] = [
       { wch: 6 },
       { wch: 18 },
@@ -4182,7 +4227,7 @@ function eksportExcel() {
       { wch: 18 },
       { wch: 24 },
     ];
-    XLSX.utils.book_append_sheet(wb, wsPelajar, "Markah Individu");
+    appendSheet(wb, wsPelajar, "Markah Individu");
 
     // 2. LEMBARAN 2: ANALISIS ITEM & DISTRAKTOR
     const headerItem = [
@@ -4271,7 +4316,7 @@ function eksportExcel() {
         ]);
       }
 
-      const wsItem = XLSX.utils.aoa_to_sheet([headerItem, ...rowsItem]);
+      const wsItem = aoaToSheet([headerItem, ...rowsItem]);
       wsItem["!cols"] = [
         { wch: 12 },
         { wch: 15 },
@@ -4288,7 +4333,7 @@ function eksportExcel() {
         { wch: 14 },
         { wch: 18 },
       ];
-      XLSX.utils.book_append_sheet(wb, wsItem, "Analisis Item & Distraktor");
+      appendSheet(wb, wsItem, "Analisis Item & Distraktor");
 
       // 3. LEMBARAN 3: RINGKASAN & TABURAN KELAS
       let totalMarkah = sortedRecords.map((r: any) => r.markah).sort((a: any, b: any) => a - b);
@@ -4364,7 +4409,7 @@ function eksportExcel() {
         ]);
       });
 
-      const wsRingkasan = XLSX.utils.aoa_to_sheet(rowsRingkasan);
+      const wsRingkasan = aoaToSheet(rowsRingkasan);
       wsRingkasan["!cols"] = [
         { wch: 32 },
         { wch: 22 },
@@ -4372,14 +4417,14 @@ function eksportExcel() {
         { wch: 14 },
         { wch: 16 },
       ];
-      XLSX.utils.book_append_sheet(wb, wsRingkasan, "Ringkasan & Taburan Kelas");
+      appendSheet(wb, wsRingkasan, "Ringkasan & Taburan Kelas");
 
       // Simpan fail Excel
       const safePentaksiran = namaPentaksiran.replace(/[^a-zA-Z0-9_\u0600-\u06FF]/g, "_");
       const safeKelas = filterValue.replace(/[^a-zA-Z0-9_\u0600-\u06FF]/g, "_");
       const tarikhStr = new Date().toISOString().slice(0, 10);
       const fileName = `Analisis_${safePentaksiran}_${safeKelas}_${tarikhStr}.xlsx`;
-      XLSX.writeFile(wb, fileName);
+      downloadWorkbookFile(wb, fileName);
 
       paparAlert("Eksport Berjaya", `Fail Excel "${fileName}" berjaya dimuat turun.`);
     } catch (err: any) {

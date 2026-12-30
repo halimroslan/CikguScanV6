@@ -13,3 +13,17 @@ export const db = initializeFirestore(
 export const auth = getAuth(app);
 export const googleProvider = new GoogleAuthProvider();
 export const storage = getStorage(app);
+
+// Optional Firebase App Check (activates automatically only when VITE_RECAPTCHA_V3_SITE_KEY is configured)
+const viteEnv = (import.meta as unknown as { env?: Record<string, string | undefined> }).env;
+const appCheckSiteKey = (viteEnv?.VITE_RECAPTCHA_V3_SITE_KEY || "").trim();
+if (appCheckSiteKey && typeof window !== "undefined") {
+  import("firebase/app-check")
+    .then(({ initializeAppCheck, ReCaptchaV3Provider }) => {
+      initializeAppCheck(app, {
+        provider: new ReCaptchaV3Provider(appCheckSiteKey),
+        isTokenAutoRefreshEnabled: true,
+      });
+    })
+    .catch(() => {});
+}

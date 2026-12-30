@@ -34,6 +34,11 @@ const MAX_IMAGE_BASE64_CHARS = 2_500_000; // ~1.8 MB binary max
 const ALLOWED_IMAGE_MIMES = new Set(["image/jpeg", "image/png", "image/webp"]);
 const RATE_WINDOW_MS = 10 * 60 * 1000; // 10 minutes
 const RATE_MAX_REQUESTS = 25;
+const BURST_WINDOW_MS = 60 * 1000; // 1 minute
+const BURST_MAX_REQUESTS = 8;
+const JWKS_MISS_COOLDOWN_MS = 60 * 1000; // Prevents cache-miss amplification via random kid flooding
+const UPSTREAM_TIMEOUT_MS = 25_000;
+const JWKS_TIMEOUT_MS = 8_000;
 
 interface ImageAttachment {
   base64: string;
@@ -44,19 +49,32 @@ interface ImageAttachment {
 const rateBuckets = new Map<string, number[]>();
 
 // Cached Google Firebase SecureToken JWKs (refreshed per Cache-Control max-age)
-let jwksCache: { keys: Map<string, GoogleJwk>; expiresAt: number } = {
+let jwksCache: { keys: Map<string, GoogleJwk>; expiresAt: number; lastFetchedAt: number } = {
   keys: new Map(),
   expiresAt: 0,
+  lastFetchedAt: 0,
 };
 
-function isRateLimited(bucketKey: string): boolean {
+function checkRateLimit(bucketKey: string): { limited: boolean; retryAfterSec: number } {
   const now = Date.now();
   const prev = rateBuckets.get(bucketKey) || [];
   const recent = prev.filter((ts) => now - ts < RATE_WINDOW_MS);
+  const recentBurst = recent.filter((ts) => now - ts < BURST_WINDOW_MS);
+
+  if (recentBurst.length >= BURST_MAX_REQUESTS) {
+    rateBuckets.set(bucketKey, recent);
+    const oldestBurst = recentBurst[0];
+    const retryAfterSec = Math.max(1, Math.ceil((BURST_WINDOW_MS - (now - oldestBurst)) / 1000));
+    return { limited: true, retryAfterSec };
+  }
+
   if (recent.length >= RATE_MAX_REQUESTS) {
     rateBuckets.set(bucketKey, recent);
-    return true;
+    const oldestWindow = recent[0];
+    const retryAfterSec = Math.max(1, Math.ceil((RATE_WINDOW_MS - (now - oldestWindow)) / 1000));
+    return { limited: true, retryAfterSec };
   }
+
   recent.push(now);
   rateBuckets.set(bucketKey, recent);
 
@@ -67,7 +85,7 @@ function isRateLimited(bucketKey: string): boolean {
       }
     }
   }
-  return false;
+  return { limited: false, retryAfterSec: 0 };
 }
 
 function getHeader(req: VercelRequest, name: string): string {
@@ -76,15 +94,15 @@ function getHeader(req: VercelRequest, name: string): string {
   return typeof raw === "string" ? raw : "";
 }
 
-function isAllowedOrigin(origin: string): boolean {
-  if (!origin) return true;
+function isAllowedOriginUrl(rawUrl: string): boolean {
+  if (!rawUrl) return false;
   try {
-    const u = new URL(origin);
+    const u = new URL(rawUrl);
     if (u.protocol === "https:") {
       if (u.hostname === "cikguscan.vercel.app") return true;
       if (/^cikguscan-[a-z0-9-]+\.vercel\.app$/i.test(u.hostname)) return true;
       const extraOrigin = process.env.ALLOWED_ORIGIN;
-      if (extraOrigin && origin === extraOrigin) return true;
+      if (extraOrigin && u.origin === extraOrigin) return true;
     }
     if (
       (u.protocol === "http:" || u.protocol === "https:") &&
@@ -94,6 +112,22 @@ function isAllowedOrigin(origin: string): boolean {
     }
   } catch {
     return false;
+  }
+  return false;
+}
+
+function isAllowedBrowserRequest(req: VercelRequest): boolean {
+  const origin = getHeader(req, "origin").trim();
+  if (origin) {
+    return isAllowedOriginUrl(origin);
+  }
+  const referer = getHeader(req, "referer").trim();
+  if (referer && isAllowedOriginUrl(referer)) {
+    return true;
+  }
+  const secFetchSite = getHeader(req, "sec-fetch-site").trim().toLowerCase();
+  if (secFetchSite === "same-origin") {
+    return true;
   }
   return false;
 }
@@ -120,12 +154,19 @@ function decodeBase64UrlJson<T>(segment: string): T | null {
 
 async function getFirebaseJwk(kid: string): Promise<GoogleJwk | null> {
   const now = Date.now();
-  if (jwksCache.expiresAt > now && jwksCache.keys.has(kid)) {
-    return jwksCache.keys.get(kid) || null;
+  if (jwksCache.expiresAt > now) {
+    const cached = jwksCache.keys.get(kid);
+    if (cached) return cached;
+    // Allow one forced refresh on rotated kid, rate-limited by cooldown to prevent kid-flooding DoS
+    if (now - jwksCache.lastFetchedAt < JWKS_MISS_COOLDOWN_MS) {
+      return null;
+    }
   }
 
   try {
-    const res = await fetch(FIREBASE_JWKS_URL);
+    const res = await fetch(FIREBASE_JWKS_URL, {
+      signal: AbortSignal.timeout(JWKS_TIMEOUT_MS),
+    });
     if (!res.ok) return null;
 
     const cc = res.headers.get("cache-control") || "";
@@ -139,7 +180,7 @@ async function getFirebaseJwk(kid: string): Promise<GoogleJwk | null> {
         map.set(k.kid, k);
       }
     }
-    jwksCache = { keys: map, expiresAt: now + maxAgeSec * 1000 };
+    jwksCache = { keys: map, expiresAt: now + maxAgeSec * 1000, lastFetchedAt: now };
     return map.get(kid) || null;
   } catch {
     return null;
@@ -253,6 +294,7 @@ async function callGemini(
       body: JSON.stringify({
         contents: [{ role: "user", parts }],
       }),
+      signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
     },
   );
 
@@ -301,6 +343,7 @@ async function callOpenRouter(
       messages: [{ role: "user", content: userContent }],
       temperature: image ? 0.1 : 0.7,
     }),
+    signal: AbortSignal.timeout(UPSTREAM_TIMEOUT_MS),
   });
 
   if (!res.ok) {
@@ -322,6 +365,9 @@ async function callOpenRouter(
 export default async function handler(req: VercelRequest, res: VercelResponse): Promise<void> {
   res.setHeader("Cache-Control", "no-store");
   res.setHeader("X-Content-Type-Options", "nosniff");
+  res.setHeader("X-Frame-Options", "DENY");
+  res.setHeader("Referrer-Policy", "no-referrer");
+  res.setHeader("Content-Security-Policy", "default-src 'none'; frame-ancestors 'none'");
 
   if (req.method !== "POST") {
     res.setHeader("Allow", "POST");
@@ -329,9 +375,14 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     return;
   }
 
-  const origin = getHeader(req, "origin");
-  if (!isAllowedOrigin(origin)) {
+  if (!isAllowedBrowserRequest(req)) {
     res.status(403).json({ error: "Sumber permintaan tidak dibenarkan." });
+    return;
+  }
+
+  const contentType = getHeader(req, "content-type").toLowerCase();
+  if (!contentType.includes("application/json")) {
+    res.status(415).json({ error: "Jenis kandungan mestilah application/json." });
     return;
   }
 
@@ -352,7 +403,11 @@ export default async function handler(req: VercelRequest, res: VercelResponse): 
     getHeader(req, "x-forwarded-for").split(",")[0]?.trim() ||
     req.socket?.remoteAddress ||
     "unknown";
-  if (isRateLimited(`uid:${verified.uid}`) || isRateLimited(`ip:${clientIp}`)) {
+  const uidLimit = checkRateLimit(`uid:${verified.uid}`);
+  const ipLimit = checkRateLimit(`ip:${clientIp}`);
+  if (uidLimit.limited || ipLimit.limited) {
+    const retryAfter = Math.max(uidLimit.retryAfterSec, ipLimit.retryAfterSec, 1);
+    res.setHeader("Retry-After", String(retryAfter));
     res.status(429).json({
       error: "Had penggunaan sementara dicapai (429). Sila tunggu sebentar atau masukkan API Key Gemini sendiri di Tetapan AI.",
     });
